@@ -489,6 +489,20 @@ async def test_tui():
         app.office.remove_staff("gem")
         await pilot.pause(0.3)
         assert "gem" not in app.cards
+        # 🪩 typing "disco" throws a party: an overlay, no message to the office, any key ends it
+        import disco
+        before = len(app.office.room.history())
+        await pilot.press(*"disco", "enter")
+        await pilot.pause(2.6 if os.environ.get("DISCO_SHOT") else 0.4)
+        assert isinstance(app.screen, disco.DiscoScreen), app.screen
+        if os.environ.get("DISCO_SHOT"):
+            app.save_screenshot(os.environ["DISCO_SHOT"])
+        await pilot.press("x")
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, disco.DiscoScreen), "a key ends the party"
+        assert len(app.office.room.history()) == before, "disco never reaches the office"
+        assert str(app.query_one("#banner").styles.color.hex).lower() == "#d97757", "title color comes back"
+        assert app.query_one("#prompt", Input).value == ""
         # drag GEMINI's name onto the manager seat
         await pilot.mouse_down("#card-gemini .grip")
         await pilot.hover("#seat")

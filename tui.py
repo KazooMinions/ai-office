@@ -26,6 +26,7 @@ from textual.widgets import (Collapsible, Footer, Input, Label, ListItem, ListVi
 from textual.widgets.option_list import Option
 
 import config
+import disco
 from adapters import AGENTS
 from commands import REGISTRY, dispatch, is_long
 from office import Office, load_minutes
@@ -365,6 +366,7 @@ class OfficeApp(App):
                 self.add_msg("system", f"{result} joined the staff ({a.tier}). Try @{result} hello, or drag "
                              f"it onto the manager seat." if a.can_manage else
                              f"{result} joined the staff ({a.tier}). Try @{result} hello.", "")
+            self.query_one("#prompt").focus()
         self.push_screen(AddStaff(), done)
 
     def set_select_options(self, name: str):
@@ -576,8 +578,18 @@ class OfficeApp(App):
             line = "/" + menu.get_option_at_index(menu.highlighted).id
         self.close_menu()
         event.input.value = ""
+        if disco.is_trigger(line):
+            return self.party()
         if line:
             self.send(line)
+
+    def party(self):
+        """🪩 Easter egg: nothing is sent to the office, the staff just dance for a bit."""
+        if isinstance(self.screen, disco.DiscoScreen):
+            return
+        dancers = [(n, hue(n)) for n in AGENTS if n in self.office.roster] or [("manager", hue("manager"))]
+        self.push_screen(disco.DiscoScreen(dancers), lambda _: (self.paint_title(),
+                                                                self.query_one("#prompt").focus()))
 
     # ---- slash-command menu: opens while you type the command word ----
     @on(Input.Changed, "#prompt")

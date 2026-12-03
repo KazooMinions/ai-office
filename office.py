@@ -965,6 +965,10 @@ def main():
             line = "/end"
         if not line:
             continue
+        import disco
+        if disco.is_trigger(line):
+            disco.plain([(n, disco.COLORS.get(n, AGENTS[n].hue)) for n in office.roster])
+            continue
         try:
             if asyncio.run(dispatch(office, line)) == "quit":
                 return
