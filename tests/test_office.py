@@ -174,6 +174,12 @@ async def test_flow():
     assert json.loads(config.STATE_PATH.read_text())["models"]["claude"] == "sonnet"
     await run("/model claude default")
     assert adapters.AGENTS["claude"].model is None
+    await run("/model fm pcc")                     # Private Cloud Compute leaves the Mac
+    assert adapters.AGENTS["fm"].tier == "cloud"
+    await run("@fm summarize: The test rocket launch code is alpha bravo charlie delta echo foxtrot.")
+    assert "blocked by privacy" in cap.last()[2]
+    await run("/model fm system")
+    assert adapters.AGENTS["fm"].tier == "local"
 
     assert await run("/end") == "quit"
     assert list(config.VAULT_DIR.glob("*AI Office minutes.md"))
@@ -181,12 +187,41 @@ async def test_flow():
 
 
 async def test_tui():
+    import state as st
     import tui
+    from textual.widgets import Input, OptionList, Select
+    # simulate a restart: saved choices must come back
+    saved = st.load()
+    saved.update(manager="claude", models={"claude": "opus", "gemini": "gemini-4-hydrogen-high"},
+                 model_lists={"claude": ["opus", "sonnet"], "gemini": ["gemini-4-hydrogen-high"],
+                              "gpt": ["gpt-6-luna"], "fm": ["system", "pcc"]})
+    st.save(saved)
+    for a in adapters.AGENTS.values():
+        a.model = None
     app = tui.OfficeApp()
     async with app.run_test(size=(190, 46)) as pilot:
-        await pilot.pause(0.2)
-        await pilot.press(*"/help", "enter")
+        await pilot.pause(0.4)
+        assert app.query_one("#sel-claude", Select).value == "opus"
+        assert app.query_one("#sel-gemini", Select).value == "gemini-4-hydrogen-high"
+        assert adapters.AGENTS["claude"].model == "opus"
+        assert str(app.query_one("#banner").styles.color.hex).lower() == "#d97757"
+
+        # "/" opens the command menu with /help first; Tab completes; Enter runs the highlighted one
+        await pilot.press("/")
+        menu = app.query_one("#cmds", OptionList)
+        assert menu.has_class("open") and menu.get_option_at_index(0).id == "help"
+        await pilot.press("backspace", *"/us", "tab")
+        assert app.query_one("#prompt", Input).value == "/usage "
+        app.query_one("#prompt", Input).value = ""
+        await pilot.press("/", "enter")
         await pilot.pause(0.3)
+        assert not menu.has_class("open")
+        from rich.console import Console
+        con = Console(record=True, width=200, file=open("/dev/null", "w"))
+        con.print(app.query_one("#feed").children[-1].render())
+        for w in list(app.query_one("#feed").children)[-3:]:
+            con.print(getattr(w, "content", ""))
+        assert "AI OFFICE: one room" in con.export_text(), con.export_text()[-600:]
         await pilot.press(*"hello office", "enter")
         await pilot.pause(1.5)
         await pilot.press(*"/usage", "enter")
@@ -202,6 +237,7 @@ async def test_tui():
         await pilot.mouse_up("#seat")
         await pilot.pause(0.2)
         assert app.office.manager_name == "gemini", app.office.manager_name
+        assert str(app.query_one("#banner").styles.color.hex).lower() == "#5fafff", "title turns blue"
         await pilot.pause(0.5)
         if len(sys.argv) > 1:
             app.save_screenshot(sys.argv[1])

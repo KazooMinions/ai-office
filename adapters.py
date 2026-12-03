@@ -10,6 +10,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -253,25 +254,41 @@ class CodexAgent(Agent):
 
 @dataclass
 class AppleFMAgent(Agent):
-    """Apple's on-device Foundation Model via bin/fm-ask (tools/fm_ask.swift). Nothing leaves
-    the Mac, so this is the one seat allowed to see private notes. Its context is small
-    (about 4k tokens), so it can't manage and its context is trimmed."""
+    """Apple Foundation Model through Apple's own CLI: `fm respond` (macOS 27, after
+    `sudo fm license`). Falls back to bin/fm-ask (tools/fm_ask.swift) where `fm` is missing.
+
+    Models: "system" runs on-device, so this is the one seat allowed to see private notes.
+    "pcc" runs on Apple's Private Cloud Compute, which leaves the Mac, so it counts as cloud.
+    The context is small (about 4k tokens), so fm can't manage and its context is trimmed."""
     tier: str = "local"
     can_manage: bool = False
+    fallback: str = str(config.ROOT / "bin" / "fm-ask")
 
     @property
     def available(self) -> bool:
-        return os.access(self.binary, os.X_OK)
+        return shutil.which(self.binary) is not None or os.access(self.fallback, os.X_OK)
+
+    def sync_tier(self):
+        self.tier = "cloud" if self.model == "pcc" else "local"
 
     async def version(self):
-        return "on-device (FoundationModels)"
+        return "Apple fm CLI" if shutil.which(self.binary) else "fm-ask (FoundationModels)"
 
     async def list_models(self):
-        return ["on-device"]
+        return ["system", "pcc"] if shutil.which(self.binary) else ["system"]
 
     async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False):
         text = prompt if raw else _compose(prompt, context, limit=6000)
-        out = await _run([self.binary, "--instructions", config.HOUSE_RULES], text, timeout,
+        if shutil.which(self.binary):
+            cmd = [self.binary, "respond", "--no-stream", "-i", config.HOUSE_RULES]
+            if self.model:
+                cmd += ["-m", self.model]
+            out = await _run(cmd, text, timeout, config.ROOT)
+            out = re.sub(r"\x1b\[[0-9;]*m", "", out).strip()
+            if out.startswith("Error:"):
+                raise AgentError("fm: " + out[6:].strip()[:300])
+            return Result.of(out)
+        out = await _run([self.fallback, "--instructions", config.HOUSE_RULES], text, timeout,
                          config.ROOT, check=False)
         try:
             data = json.loads(out.strip().splitlines()[-1])
@@ -288,7 +305,7 @@ AGENTS: dict[str, Agent] = {
     "claude": ClaudeAgent("claude", "claude", ORANGE),
     "gemini": GeminiAgent("gemini", "agy", BLUE),
     "gpt": CodexAgent("gpt", "codex", GREEN),
-    "fm": AppleFMAgent("fm", str(config.ROOT / "bin" / "fm-ask"), GREY),
+    "fm": AppleFMAgent("fm", "fm", GREY),
 }
 
 

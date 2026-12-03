@@ -142,6 +142,7 @@ class Office:
         for name, model in self.state["models"].items():
             if name in AGENTS:
                 AGENTS[name].model = model or None
+        AGENTS["fm"].sync_tier()                 # pcc leaves the Mac: cloud tier
         AGENTS["claude"].deny = self.privacy.deny_rules()
         self.roster = [n for n, a in AGENTS.items() if a.available]
         self.manager_name = self.state["manager"]
@@ -199,6 +200,8 @@ class Office:
 
     def set_model(self, name: str, model: str | None):
         AGENTS[name].model = model or None
+        if name == "fm":
+            AGENTS["fm"].sync_tier()
         if name == self.manager_name:
             self.manager.model = model or None
         self.state["models"][name] = model or None

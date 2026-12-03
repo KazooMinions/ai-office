@@ -17,18 +17,22 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Collapsible, Footer, Input, Label, ListItem, ListView, Select, Static
+from textual.widgets import (Collapsible, Footer, Input, Label, ListItem, ListView, OptionList, Select,
+                             Static)
+from textual.widgets.option_list import Option
 
 import config
 from adapters import AGENTS
-from commands import dispatch, is_long
+from commands import REGISTRY, dispatch, is_long
 from office import Office, load_minutes
 
 BANNER = (" ▄▀█ █   █▀█ █▀▀ █▀▀ █ █▀▀ █▀▀\n"
           " █▀█ █   █▄█ █▀  █▀  █ █▄▄ ██▄")
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HUE = {"manager": "#d97757", "claude": "#e8a47c", "gemini": "#5fafff", "gpt": "#87d787",
-       "fm": "#c0c0c0", "you": "#ffffff", "system": "#8a8a8a"}
+       "fm": "#2ec4b6", "you": "#ffffff", "system": "#8a8a8a"}
+# The AI OFFICE title takes the manager's color.
+TITLE_HUE = {"claude": "#d97757", "gemini": "#5fafff", "gpt": "#ffffff", "fm": "#2ec4b6"}
 ROLE = {"claude": "reasoning · critique", "gemini": "long context · research",
         "gpt": "code · math · 2nd opinion", "fm": "on-device · private notes"}
 
@@ -80,11 +84,10 @@ class AgentCard(Vertical):
 
     def compose(self) -> ComposeResult:
         a = AGENTS[self.agent]
-        label = "on-device" if self.agent == "fm" else (a.model or "default")
         with Horizontal(classes="row"):
-            yield Select([(label, a.model or "")], value=a.model or "", allow_blank=False,
-                         compact=True, id=f"sel-{self.agent}", classes="model",
-                         disabled=not a.available or self.agent == "fm")
+            yield Select([(a.model or "default", a.model or "")], value=a.model or "",
+                         allow_blank=False, compact=True, id=f"sel-{self.agent}", classes="model",
+                         disabled=not a.available)
             yield Grip(self.agent)
         line = Static(id=f"line-{self.agent}", classes="line")
         line.ALLOW_SELECT = False
@@ -118,13 +121,24 @@ class Seat(Static):
         working = app.manager_state == "working"
         t = Text()
         t.append("MANAGER SEAT\n", style="bold #6c6c6c")
-        t.append(SPIN[app.frame % len(SPIN)] + " " if working else "★ ", style="#d97757")
+        t.append(SPIN[app.frame % len(SPIN)] + " " if working else "★ ", style=TITLE_HUE.get(name, "#d97757"))
         t.append(name.upper(), style=f"bold {HUE[name]}")
         t.append(f"  {a.model or 'default'}\n", style="#9a9a9a")
         hint = app.manager_detail if working else (
             f"drop to make {app.dragging} manager" if app.dragging else "drag a staff name here to swap")
         t.append(f"  {hint[:32]}", style="#d97757" if app.dragging else "#5a5a5a")
         return t
+
+
+class PromptInput(Input):
+    """The prompt box. Up/Down/Tab drive the slash-command menu while it's open."""
+    async def _on_key(self, event):
+        moves = {"up": -1, "down": 1}
+        if event.key in moves and self.app.menu_move(moves[event.key]):
+            event.prevent_default(); event.stop(); return
+        if event.key == "tab" and self.app.menu_complete():
+            event.prevent_default(); event.stop(); return
+        await super()._on_key(event)
 
 
 class Sink:
@@ -192,6 +206,8 @@ class OfficeApp(App):
     .fold { padding: 0; }
     #busy { height: 1; padding: 0 2; color: #8a8a8a; }
     #prompt { margin: 0 1; border: tall #3a3a3a; background: #161616; }
+    #cmds { display: none; max-height: 14; margin: 0 1; background: #1a1a1a; border: round #3a3a3a; }
+    #cmds.open { display: block; }
     #prompt:focus { border: tall #d97757; }
     #panel { width: 36; padding: 1 1; border-left: solid #2a2a2a; }
     #panel Static { margin-bottom: 1; }
@@ -231,8 +247,9 @@ class OfficeApp(App):
                     yield card
             with Vertical():
                 yield VerticalScroll(id="feed")
+                yield OptionList(id="cmds")
                 yield Static(id="busy")
-                yield Input(placeholder="Ask the office…   /help for commands · @gemini @gpt @claude @fm "
+                yield PromptInput(placeholder="Ask the office…   /help for commands · @gemini @gpt @claude @fm "
                                         "to ask one directly", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
@@ -256,7 +273,13 @@ class OfficeApp(App):
             self.add_output(r["path"], r["agent"], r["lines"])
         self.load_models()
         self.update_panel()
+        self.paint_title()
         self.tick()
+
+    def paint_title(self):
+        hue = TITLE_HUE.get(self.office.manager_name, "#d97757")
+        self.query_one("#banner").styles.color = hue
+        self.query_one(Seat).styles.border = ("round", hue)
 
     def on_resize(self, event):
         self.query_one("#panel").display = event.size.width >= 150
@@ -264,7 +287,7 @@ class OfficeApp(App):
     @work
     async def load_models(self):
         for name in self.cards:
-            if AGENTS[name].available and name != "fm":
+            if AGENTS[name].available:
                 await self.office.model_options(name)
                 self.set_select_options(name)
         self.loading_models = False
@@ -373,9 +396,10 @@ class OfficeApp(App):
         self.query_one(Seat).refresh()
         for name, card in self.cards.items():
             card.update_line()
-            if name != "fm" and not self.loading_models and AGENTS[name].available:
+            if not self.loading_models and AGENTS[name].available:
                 self.set_select_options(name)
         self.update_panel()
+        self.paint_title()
 
     # ---- drag a staff name onto the seat ----
     def drag_start(self, name):
@@ -424,9 +448,58 @@ class OfficeApp(App):
     @on(Input.Submitted, "#prompt")
     def submitted(self, event: Input.Submitted):
         line = event.value.strip()
+        menu = self.query_one("#cmds", OptionList)
+        if menu.has_class("open") and menu.highlighted is not None:
+            line = "/" + menu.get_option_at_index(menu.highlighted).id
+        self.close_menu()
         event.input.value = ""
         if line:
             self.send(line)
+
+    # ---- slash-command menu: opens while you type the command word ----
+    @on(Input.Changed, "#prompt")
+    def typed(self, event: Input.Changed):
+        v = event.value
+        menu = self.query_one("#cmds", OptionList)
+        if not v.startswith("/") or " " in v:
+            return self.close_menu()
+        word = v[1:].lower()
+        names = [n for n in REGISTRY if n.startswith(word)] or \
+                [n for n in REGISTRY if word in n]
+        if not names:
+            return self.close_menu()
+        menu.clear_options()
+        menu.add_options([Option(Text.assemble((REGISTRY[n].usage, "bold #e0e0e0"), "  ",
+                                               (REGISTRY[n].summary, "#7a7a7a")), id=n) for n in names])
+        menu.highlighted = 0
+        menu.add_class("open")
+
+    def close_menu(self):
+        self.query_one("#cmds", OptionList).remove_class("open")
+
+    def menu_move(self, step: int) -> bool:
+        menu = self.query_one("#cmds", OptionList)
+        if not menu.has_class("open") or not menu.option_count:
+            return False
+        menu.highlighted = ((menu.highlighted or 0) + step) % menu.option_count
+        return True
+
+    def menu_complete(self) -> bool:
+        menu = self.query_one("#cmds", OptionList)
+        if not menu.has_class("open") or menu.highlighted is None:
+            return False
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = "/" + menu.get_option_at_index(menu.highlighted).id + " "
+        prompt.cursor_position = len(prompt.value)
+        return True
+
+    @on(OptionList.OptionSelected, "#cmds")
+    def picked(self, event: OptionList.OptionSelected):
+        self.close_menu()
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = ""
+        prompt.focus()
+        self.send("/" + event.option.id)
 
     def send(self, line: str):
         self.add_msg("you", line, "")
@@ -453,6 +526,8 @@ class OfficeApp(App):
         return any(w.group == "office" and w.is_running for w in self.workers)
 
     def action_stop(self):
+        if self.query_one("#cmds").has_class("open"):
+            return self.close_menu()
         if self._running():
             self.workers.cancel_group(self, "office")
             self.office.room.post("system", "note", "stopped by the user")

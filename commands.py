@@ -148,7 +148,8 @@ def _cut(text: str, n: int) -> str:
 
 # ---------------- commands ----------------
 
-@command("help", "/help [command]", "List commands, or show how one works", aliases=("h", "commands"))
+@command("help", "/help [command]", "What this app does, how to use it, and every command",
+         aliases=("h", "commands"))
 async def _help(office, args):
     if args:
         cmd = lookup(args[0].lstrip("/"))
@@ -159,12 +160,29 @@ async def _help(office, args):
             if not cmd.idle_only else "\nno model calls; waits for the current request"
         return office.out.show("system", f"{cmd.usage}\n{cmd.summary}{extra}{cost}", "/help")
     width = max(len(c.usage) for c in REGISTRY.values())
-    lines = [f"{c.usage.ljust(width)}  {c.summary}{'  (model)' if c.models else ''}"
-             for c in REGISTRY.values()]
-    lines += ["", f"{'@agent <message>'.ljust(width)}  Ask one agent directly: "
-                  + ", ".join('@' + n for n in AGENTS),
-              f"{'<anything else>'.ljust(width)}  A request for the manager",
-              "", "(model) = uses a model call. Everything else is free and works mid-run."]
+    guide = f"""AI OFFICE: one room, several AIs, and you.
+You talk to the manager (now: {office.manager_name}). It splits your request into tasks, hands
+them to the staff, reviews what comes back, and answers you. Only the manager writes to you:
+staff results are folded (click ▶ to open them) and their code is saved to Outputs.
+
+HOW TO
+  Ask anything            Type it and press Enter.
+  Ask one AI directly     @claude, @gemini, @gpt or @fm, then your message.
+  Change the manager      Drag a staff name (the ⠿ handle) onto the MANAGER SEAT box,
+                          or type /manager gemini. The AI OFFICE title takes its color:
+                          claude orange · gemini blue · gpt white. fm can't manage.
+  Pick a model            Use the dropdown left of each name. Choices are saved and come
+                          back next time; /models check greys out the ones that fail.
+  Keep notes private      Private notes only go to fm on its on-device "system" model.
+                          A cloud call that quotes them is blocked. See /privacy.
+  Stop                    Esc stops the current run. Free commands still work mid-run.
+  Keys                    Ctrl+E save minutes & quit · Ctrl+Q quit · Ctrl+B side panel ·
+                          Ctrl+L clear feed
+
+COMMANDS  (type / to pick one; ↑↓ to move, Tab to complete, Enter to run)"""
+    lines = [guide] + [f"  {c.usage.ljust(width)}  {c.summary}{'  (model)' if c.models else ''}"
+                       for c in REGISTRY.values()]
+    lines += ["", "(model) = uses a model call. Everything else is free and works mid-run."]
     office.out.show("system", "\n".join(lines), "/help")
 
 
