@@ -68,6 +68,10 @@ class Room:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
         if "private" not in cols:            # databases made before privacy tiers
             self.db.execute("ALTER TABLE messages ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
+        scols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
+        for col in ("manager", "workspace"):   # added for /resume
+            if col not in scols:
+                self.db.execute(f"ALTER TABLE sessions ADD COLUMN {col} TEXT")
         self.session_id = self.db.execute(
             "INSERT INTO sessions(started) VALUES (?)", (time.time(),)
         ).lastrowid
@@ -167,6 +171,51 @@ class Room:
     def outputs(self, limit=50):
         return self.db.execute("SELECT * FROM outputs WHERE session_id=? ORDER BY id DESC LIMIT ?",
                                (self.session_id, limit)).fetchall()
+
+    # ---- sessions: /sessions and /resume ----
+    def save_manager(self, manager: str, manager_session: str | None, workspace: str):
+        self.db.execute("UPDATE sessions SET manager=?, manager_session=?, workspace=? WHERE id=?",
+                        (manager, manager_session, workspace, self.session_id))
+        self.db.commit()
+
+    def sessions(self, limit=15):
+        """Earlier sessions that had at least one request, newest first."""
+        return self.db.execute(
+            "SELECT s.*, COUNT(m.id) prompts, MIN(m.id) first_id, MAX(m.ts) last_ts, "
+            "(SELECT content FROM messages WHERE session_id=s.id AND speaker='you' AND kind='prompt' "
+            " ORDER BY id LIMIT 1) title "
+            "FROM sessions s JOIN messages m ON m.session_id=s.id AND m.speaker='you' AND m.kind='prompt' "
+            "GROUP BY s.id ORDER BY last_ts DESC LIMIT ?", (limit,)).fetchall()
+
+    def session(self, sid: int):
+        return self.db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+
+    def switch(self, sid: int):
+        """Continue session sid. The empty session this run started with is dropped."""
+        if not self.db.execute("SELECT 1 FROM messages WHERE session_id=?", (self.session_id,)).fetchone():
+            for table in ("calls", "tasks", "outputs"):
+                self.db.execute(f"DELETE FROM {table} WHERE session_id=?", (self.session_id,))
+            self.db.execute("DELETE FROM sessions WHERE id=?", (self.session_id,))
+        self.session_id = sid
+        self.db.execute("UPDATE sessions SET ended=NULL WHERE id=?", (sid,))
+        self.db.commit()
+
+    def count_prompts(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM messages WHERE session_id=? AND speaker='you' "
+                               "AND kind='prompt'", (self.session_id,)).fetchone()[0]
+
+    def answers(self, limit=10):
+        """Replies meant for the user, newest first: manager finals, direct replies, reviews."""
+        return self.db.execute(
+            "SELECT * FROM messages WHERE session_id=? AND ((speaker='manager' AND kind='final') "
+            "OR (kind IN ('result','review') AND round IS NULL)) ORDER BY id DESC LIMIT ?",
+            (self.session_id, limit)).fetchall()
+
+    def history(self, limit=200) -> list[str]:
+        """Your earlier prompts across sessions, oldest first (for the ↑ key)."""
+        rows = self.db.execute("SELECT content FROM messages WHERE speaker='you' AND kind='prompt' "
+                               "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [r[0] for r in reversed(rows)]
 
     def end(self, manager_session: str | None, minutes_path: str | None):
         self.db.execute(

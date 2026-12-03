@@ -1,1 +1,2 @@
 textual>=8
+pypdf>=4

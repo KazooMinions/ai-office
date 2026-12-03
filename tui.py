@@ -4,14 +4,17 @@ Left:   the manager seat (drag any staff card onto it) and the staff, each with 
 Middle: the feed. Only the manager writes to you; worker results are folded.
 Right:  environment, context, connectors, outputs.
 """
+import os
 import shutil
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
 from rich.console import Group
 from rich.markdown import Markdown
+from rich.syntax import Syntax
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
@@ -80,7 +83,7 @@ class AgentCard(Vertical):
         super().__init__(id=f"card-{name}", classes="card")
         self.agent = name
         self.state = "idle" if AGENTS[name].available else "offline"
-        self.detail, self.frame = "", 0
+        self.detail, self.frame, self.since = "", 0, 0.0
 
     def compose(self) -> ComposeResult:
         a = AGENTS[self.agent]
@@ -104,6 +107,8 @@ class AgentCard(Vertical):
                 "offline": ("○", "#444444")}[self.state]
         text = {"offline": "not installed", "idle": ROLE[self.agent]}.get(self.state, self.detail or self.state)
         text = " ".join(text.split())
+        if self.state == "working":
+            text = f"{time.time() - self.since:.0f}s · {text}"
         t = Text.assemble((f"{icon[0]} ", f"bold {icon[1]}"),
                           (text[:32] + "…" if len(text) > 32 else text,
                            "#ff8787" if self.state == "error" else "#9a9a9a"))
@@ -134,7 +139,8 @@ class PromptInput(Input):
     """The prompt box. Up/Down/Tab drive the slash-command menu while it's open."""
     async def _on_key(self, event):
         moves = {"up": -1, "down": 1}
-        if event.key in moves and self.app.menu_move(moves[event.key]):
+        if event.key in moves and (self.app.menu_move(moves[event.key])
+                                   or self.app.history_move(moves[event.key])):
             event.prevent_default(); event.stop(); return
         if event.key == "tab" and self.app.menu_complete():
             event.prevent_default(); event.stop(); return
@@ -160,6 +166,9 @@ class Sink:
     def clear(self):
         self.app.action_clear()
 
+    def replay(self, rows):
+        self.app.replay(rows)
+
     def refresh(self):
         self.app.refresh_staff()
 
@@ -167,7 +176,10 @@ class Sink:
 def make_msg(speaker: str, text: str, kind: str):
     hue = HUE.get(speaker, "#8a8a8a")
     plain = kind.startswith(("plan", "/")) or kind == "error" or speaker in ("you", "system")
-    body = Text(text, style="#ff8787" if kind == "error" else "") if plain else Markdown(text)
+    if kind.startswith("/diff ") and text.startswith("diff --git"):
+        body = Syntax(text, "diff", theme="monokai", background_color="#171717", word_wrap=True)
+    else:
+        body = Text(text, style="#ff8787" if kind == "error" else "") if plain else Markdown(text)
     if kind.startswith("round") and speaker in AGENTS:       # worker result: folded away
         lines = str(text).count("\n") + 1
         box = Collapsible(Static(body), title=f"{speaker} · {kind} · {lines} lines",
@@ -219,6 +231,8 @@ class OfficeApp(App):
         Binding("ctrl+e", "end", "Save minutes & quit", priority=True),
         Binding("ctrl+b", "panel", "Side panel"),
         Binding("ctrl+l", "clear", "Clear feed"),
+        Binding("ctrl+y", "copy_answer", "Copy answer", priority=True),
+        Binding("ctrl+g", "editor", "Editor", priority=True),
         Binding("ctrl+q", "quit_now", "Quit", priority=True),
     ]
 
@@ -230,8 +244,12 @@ class OfficeApp(App):
         self.started = time.time()
         self.frame = 0
         self.dragging: str | None = None
-        self.manager_state, self.manager_detail = "idle", ""
+        self.manager_state, self.manager_detail, self.manager_since = "idle", "", 0.0
         self.loading_models = True
+        self.history = [h.split("\n\n## Attached files")[0] for h in self.office.room.history()]
+        self.hist_pos: int | None = None      # index into history while browsing with ↑↓
+        self.draft = ""
+        self.run_started = 0.0
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -249,8 +267,8 @@ class OfficeApp(App):
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
                 yield Static(id="busy")
-                yield PromptInput(placeholder="Ask the office…   /help for commands · @gemini @gpt @claude @fm "
-                                        "to ask one directly", id="prompt")
+                yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @claude @fm to ask one · "
+                                        "drag a file in to attach · ↑ history · Ctrl+G editor", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
                 yield Static(id="ctx")
@@ -268,7 +286,13 @@ class OfficeApp(App):
                                f"Memory: {n} earlier minutes loaded. Privacy guard on: "
                                f"{len(self.office.privacy.files())} private notes stay with fm.\n"
                                "Only the manager writes to you: worker results are folded (click to "
-                               "open) and code lands in Outputs. /help lists commands.", "")
+                               "open) and code lands in Outputs. /help explains everything.", "")
+        missing = [n for n in AGENTS if n not in self.office.roster]
+        if self.office.first_run:
+            self.add_msg("system", "Welcome! First run, so here's a setup check. Type /help any time.", "")
+            self.send("/doctor", echo=False)
+        elif missing:
+            self.add_msg("system", f"Not available: {', '.join(missing)}. /doctor says how to fix it.", "")
         for r in reversed(self.office.room.outputs()):
             self.add_output(r["path"], r["agent"], r["lines"])
         self.load_models()
@@ -321,8 +345,21 @@ class OfficeApp(App):
         if self.frame % 10 == 1:
             self.update_panel()
         busy = self.query_one("#busy", Static)
-        busy.update(Text.assemble((SPIN[self.frame % len(SPIN)] + " ", "#d97757"), self.busy_text,
-                                  ("   esc to stop", "#5a5a5a")) if self.busy_text else "")
+        if self.busy_text:
+            t = Text.assemble((SPIN[self.frame % len(SPIN)] + " ", "#d97757"))
+            working = [(n, c) for n, c in self.cards.items() if c.state == "working"]
+            if self.manager_state == "working":
+                t.append(f"manager {time.time() - self.manager_since:.0f}s · {self.manager_detail[:30]}   ",
+                         style=TITLE_HUE.get(self.office.manager_name, "#d97757"))
+            for n, c in working:
+                t.append(f"{n} {time.time() - c.since:.0f}s", style=f"bold {HUE[n]}")
+                t.append(f" · {' '.join(c.detail.split())[:28]}   ", style="#8a8a8a")
+            if not working and self.manager_state != "working":
+                t.append(self.busy_text)
+            t.append("esc to stop", style="#5a5a5a")
+            busy.update(t)
+        else:
+            busy.update("")
 
     def update_panel(self):
         o = self.office
@@ -333,6 +370,13 @@ class OfficeApp(App):
             ("  ▭ workspace  ", "#6c6c6c"), (f"{home}\n", ""),
             ("  ▤ vault      ", "#6c6c6c"), (f"{config.VAULT_DIR.parent.name}/{config.VAULT_DIR.name}\n", ""),
             ("  ★ manager    ", "#6c6c6c"), (f"{o.manager_name} · {AGENTS[o.manager_name].model or 'default'}\n", ""),
+            ("  ⇄ mode       ", "#6c6c6c"), (f"{o.mode}\n", ""),
+            ("  ⎇ project    ", "#6c6c6c"),
+            (f"{o.project.name}" + (f" · {o.project.branch()}" if o.project.is_git else "") + "\n", ""),
+            ("  ✎ write      ", "#6c6c6c"),
+            ("ON" if o.write else "off", "bold #e8a47c" if o.write else ""),
+            ((f" · {len(o.bench.pending)} to apply" if o.bench and o.bench.pending
+              else " · tested" if o.write and o.test_cmd else "") + "\n", "#e8a47c"),
             ("  ◉ privacy    ", "#6c6c6c"),
             (f"{'on' if p.enabled else 'OFF'} · {len(p.files())} private"
              + (f" · {p.blocked} blocked" if p.blocked else ""),
@@ -385,10 +429,14 @@ class OfficeApp(App):
 
     def set_agent(self, name, state, detail=""):
         if name == "manager":
+            if state == "working" and self.manager_state != "working":
+                self.manager_since = time.time()
             self.manager_state, self.manager_detail = state, detail
             self.query_one(Seat).refresh()
         elif name in self.cards:
             card = self.cards[name]
+            if state == "working" and card.state != "working":
+                card.since = time.time()
             card.state, card.detail = state, detail
             card.update_line()
 
@@ -447,7 +495,7 @@ class OfficeApp(App):
     # ---- input: every line goes through commands.dispatch ----
     @on(Input.Submitted, "#prompt")
     def submitted(self, event: Input.Submitted):
-        line = event.value.strip()
+        line = event.value.replace(" ⏎ ", "\n").strip()
         menu = self.query_one("#cmds", OptionList)
         if menu.has_class("open") and menu.highlighted is not None:
             line = "/" + menu.get_option_at_index(menu.highlighted).id
@@ -460,6 +508,7 @@ class OfficeApp(App):
     @on(Input.Changed, "#prompt")
     def typed(self, event: Input.Changed):
         v = event.value
+        self.hist_pos = None
         menu = self.query_one("#cmds", OptionList)
         if not v.startswith("/") or " " in v:
             return self.close_menu()
@@ -501,16 +550,23 @@ class OfficeApp(App):
         prompt.focus()
         self.send("/" + event.option.id)
 
-    def send(self, line: str):
-        self.add_msg("you", line, "")
+    def send(self, line: str, echo: bool = True):
+        if echo:
+            self.add_msg("you", line, "")
+            if not self.history or self.history[-1] != line:
+                self.history.append(line)
+        self.hist_pos = None
         self.run_worker(self.run_line(line), group="office" if is_long(line) else "cmd")
 
     async def run_line(self, line: str):
+        t0 = time.time()
         try:
             if await dispatch(self.office, line) == "quit":
                 self.busy_text = "closing"
                 self.set_timer(1.2, self.exit)
                 return
+            if is_long(line) and time.time() - t0 >= config.NOTIFY_AFTER_S:
+                self.notify_done(time.time() - t0)
         finally:
             if not self.office.busy and self.busy_text != "closing":
                 self.busy_text = ""
@@ -521,7 +577,76 @@ class OfficeApp(App):
                 if self.manager_state == "working":
                     self.set_agent("manager", "idle")
 
+    # ---- prompt history (↑↓ when the command menu is closed) ----
+    def history_move(self, step: int) -> bool:
+        prompt = self.query_one("#prompt", Input)
+        if not self.history or (self.hist_pos is None and step > 0):
+            return False
+        if self.hist_pos is None:
+            self.draft = prompt.value
+            self.hist_pos = len(self.history)
+        self.hist_pos = max(0, min(len(self.history), self.hist_pos + step))
+        value = self.draft if self.hist_pos == len(self.history) else self.history[self.hist_pos]
+        if self.hist_pos == len(self.history):
+            self.hist_pos = None
+        with prompt.prevent(Input.Changed):
+            prompt.value = value.replace("\n", " ⏎ ") if "\n" in value else value
+        prompt.cursor_position = len(prompt.value)
+        return True
+
+    def notify_done(self, secs: float):
+        """A long run finished: ring the bell and post a macOS notification (no content, just that)."""
+        self.bell()
+        if shutil.which("osascript"):
+            subprocess.Popen(["osascript", "-e", f'display notification "Done after {secs:.0f}s" '
+                              'with title "AI Office" sound name "Glass"'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def replay(self, rows):
+        """Show an earlier session's conversation after /resume."""
+        self.action_clear()
+        for r in rows:
+            sp, kind, body = r["speaker"], r["kind"], r["content"]
+            if sp == "you" and kind == "prompt":
+                self.add_msg("you", body.split("\n\n## Attached files")[0], "")
+            elif sp == "manager" and kind == "final":
+                self.add_msg("manager", self.office.extract_outputs("manager", body, save_new=False)[0], "final")
+            elif sp == "manager" and kind == "plan":
+                self.add_msg("manager", body, f"plan · round {r['round']}")
+            elif kind in ("result", "review") and sp in AGENTS:
+                shown = self.office.extract_outputs(sp, body, save_new=False)[0]
+                self.add_msg(sp, shown, f"round {r['round']}" if r["round"] else kind)
+            elif kind == "error":
+                self.add_msg(sp, body, "error")
+        outs = self.query_one("#outs", ListView)
+        outs.clear()
+        for r in reversed(self.office.room.outputs()):
+            self.add_output(r["path"], r["agent"], r["lines"])
+
     # ---- actions ----
+    def action_copy_answer(self):
+        self.send("/copy", echo=False)
+
+    def action_editor(self):
+        """Ctrl+G: write a long prompt in $VISUAL / $EDITOR, then send it."""
+        prompt = self.query_one("#prompt", Input)
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+        fd, path = tempfile.mkstemp(prefix="office-", suffix=".md")
+        with os.fdopen(fd, "w") as f:
+            f.write(prompt.value)
+        try:
+            with self.suspend():
+                subprocess.run([*editor.split(), path])
+            text = open(path, encoding="utf-8").read().strip()
+        except Exception as e:
+            self.add_msg("system", f"Couldn't open {editor}: {e}. Set $EDITOR.", "error")
+            return
+        finally:
+            os.unlink(path)
+        prompt.value = ""
+        if text:
+            self.send(text)
+
     def _running(self) -> bool:
         return any(w.group == "office" and w.is_running for w in self.workers)
 
@@ -548,7 +673,7 @@ class OfficeApp(App):
             self.send("/end")
 
     def action_quit_now(self):
-        self.office.room.end(self.office.manager.session_id, None)
+        self.office.shutdown()
         self.exit()
 
 

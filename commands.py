@@ -11,15 +11,23 @@ Commands that call no model run even while a request is in progress (/usage, /ta
 import asyncio
 import copy
 import difflib
+import importlib.metadata
+import os
+import re
 import shlex
+import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Awaitable, Callable
 
+import attach
 import config
+import project
 import state as st
-from adapters import AGENTS, AgentError
+from adapters import AGENTS, LIMITS, AgentError
 
 
 @dataclass
@@ -64,7 +72,8 @@ def parse(line: str) -> tuple[str, str, list[str]]:
         return "cmd", BARE[line.lower()], []
     if line.startswith("@"):
         name, _, msg = line[1:].partition(" ")
-        return "mention", name.lower(), [msg.strip()]
+        if re.fullmatch(r"[A-Za-z]+", name):          # @gemini …  (but @notes/plan.md is a file)
+            return "mention", name.lower(), [msg.strip()]
     return "prompt", "", [line]
 
 
@@ -113,8 +122,18 @@ async def dispatch(office, line: str) -> str | None:
         if not args[0]:
             say(f"Usage: @{name} <message>", "error")
             return None
-        return await _busy(office, office.direct(name, args[0]))
-    return await _busy(office, office.handle(args[0]))
+        return await _busy(office, office.direct(name, args[0], _attach(office, args[0])))
+    return await _busy(office, office.handle(args[0], _attach(office, args[0])))
+
+
+def _attach(office, text: str):
+    """Files named in the prompt (@path, or a path dragged into the terminal)."""
+    paths = attach.find(text, office.project.root)
+    att = attach.expand(text, paths, office.session_dir() / "attachments", office.privacy)
+    if att.files:
+        office.out.show("system", "attached: " + ", ".join(a.label for a in att.files)
+                        + ("  (private: only fm may see it)" if att.private else ""), "")
+    return att
 
 
 async def _busy(office, coro):
@@ -161,23 +180,28 @@ async def _help(office, args):
         return office.out.show("system", f"{cmd.usage}\n{cmd.summary}{extra}{cost}", "/help")
     width = max(len(c.usage) for c in REGISTRY.values())
     guide = f"""AI OFFICE: one room, several AIs, and you.
-You talk to the manager (now: {office.manager_name}). It splits your request into tasks, hands
-them to the staff, reviews what comes back, and answers you. Only the manager writes to you:
-staff results are folded (click ▶ to open them) and their code is saved to Outputs.
+You talk to the manager (now: {office.manager_name}). Short questions get a quick answer from it;
+real work gets planned, handed to the staff, reviewed, and summed up. Only the manager writes to
+you: staff results are folded (click ▶ to open them) and their code is saved to Outputs.
 
 HOW TO
-  Ask anything            Type it and press Enter.
+  Ask anything            Type it and press Enter. /mode quick|team|auto picks how (now: {office.mode}).
   Ask one AI directly     @claude, @gemini, @gpt or @fm, then your message.
+  Attach a file           Drag it into the prompt, or type @path/to/file (PDF, Word, text, images).
   Change the manager      Drag a staff name (the ⠿ handle) onto the MANAGER SEAT box,
                           or type /manager gemini. The AI OFFICE title takes its color:
                           claude orange · gemini blue · gpt white. fm can't manage.
-  Pick a model            Use the dropdown left of each name. Choices are saved and come
-                          back next time; /models check greys out the ones that fail.
-  Keep notes private      Private notes only go to fm on its on-device "system" model.
-                          A cloud call that quotes them is blocked. See /privacy.
-  Stop                    Esc stops the current run. Free commands still work mid-run.
-  Keys                    Ctrl+E save minutes & quit · Ctrl+Q quit · Ctrl+B side panel ·
-                          Ctrl+L clear feed
+  Pick a model            Use the dropdown left of each name. Choices are saved.
+  Work on code            /cd ~/your/project, then /write on: agents edit their own copy (a git
+                          worktree), tests run on every change, and you /diff, /apply or /reject.
+                          /race <task> has every agent try; /review checks your changes.
+  Earlier conversations   /sessions lists them, /resume N picks one up again.
+  Copy an answer          /copy (or Ctrl+Y). Selecting text with the mouse needs Option-drag.
+  Keep notes private      Private notes only go to fm on its on-device "system" model. See /privacy.
+  Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.
+  Keys                    ↑↓ earlier prompts · Ctrl+G write a long prompt in your editor ·
+                          Esc stop · Ctrl+Y copy answer · Ctrl+E save minutes & quit ·
+                          Ctrl+Q quit · Ctrl+B side panel · Ctrl+L clear feed
 
 COMMANDS  (type / to pick one; ↑↓ to move, Tab to complete, Enter to run)"""
     lines = [guide] + [f"  {c.usage.ljust(width)}  {c.summary}{'  (model)' if c.models else ''}"
@@ -210,13 +234,14 @@ async def _usage(office, args):
                   f"{'total':<9}{tot['calls']:>6}{tot['ok']:>5}{_secs(tot['seconds']):>9}"
                   f"{_k(tot['tin']):>11}{_k(tot['tout']):>8}"
                   f"{('$%.3f' % tot['cost']) if tot['cost'] else '–':>11}"]
+    lines += ["", "subscription limits:"] + await _limit_lines()
     hits = office.room.last_limit_errors()
     if hits:
         lines.append("")
         lines += [f"limit · {h['agent']} at {datetime.fromtimestamp(h['ts']):%d %b %H:%M}: "
                   f"{_cut(h['error'], 110)}" for h in hits]
-    lines += ["", "Counts are what this office measured. The CLIs don't report how much of your",
-              "subscription is left; API-equiv is Claude's own estimate of what the call would cost."]
+    lines += ["", "Counts are what this office measured. API-equiv is Claude's own estimate of what the",
+              "calls would cost on the API; on a subscription you pay nothing per call."]
     office.out.show("system", "\n".join(lines), "/usage")
 
 
@@ -453,12 +478,338 @@ async def _end(office, args):
         except AgentError as e:
             office.out.show("system", f"Couldn't write minutes: {e}\n/quit closes without them.", "error")
             return None
-    office.room.end(office.manager.session_id, str(path) if path else None)
+    office.shutdown(path)
     office.out.show("system", f"Minutes saved to {path}" if path else "Nothing to minute. Bye.", "/end")
     return "quit"
 
 
 @command("quit", "/quit", "Quit without minutes", aliases=("exit", "q"))
 async def _quit(office, args):
-    office.room.end(office.manager.session_id, None)
+    office.shutdown()
     return "quit"
+
+
+# ---------------- limits (for /usage) ----------------
+
+LIMIT_NAMES = {"five_hour": "5-hour", "seven_day": "7-day", "seven_day_opus": "7-day Opus",
+               "seven_day_sonnet": "7-day Sonnet"}
+
+
+async def _limit_lines() -> list[str]:
+    out = []
+    c = LIMITS.get("claude")
+    if c:
+        parts = []
+        for k, v in sorted(c.items()):
+            used = v.get("used")
+            amount = f"{used:.0%} used" if isinstance(used, (int, float)) else (v.get("status") or "?")
+            reset = f", resets {datetime.fromtimestamp(v['resets']):%a %H:%M}" if v.get("resets") else ""
+            parts.append(f"{LIMIT_NAMES.get(k, k.replace('_', ' '))} {amount}{reset}")
+        out.append("  claude   " + " · ".join(parts))
+    else:
+        out.append("  claude   reported after its first call in this run")
+    g = AGENTS.get("gemini")
+    if g and g.available:
+        q = await g.quota()
+        out.append("  gemini   " + (q or "couldn't read `agy usage`"))
+    out.append("  gpt      codex doesn't report it")
+    out.append("  fm       on-device: no limit")
+    return out
+
+
+# ---------------- modes, copy, sessions ----------------
+
+@command("mode", "/mode [auto|quick|team]", "How requests run: quick (one model), team, or auto-pick")
+async def _mode(office, args):
+    if not args:
+        return office.out.show("system", f"Mode: {office.mode}\n"
+                               "  auto   short questions get a quick answer; real work goes to the team\n"
+                               "  quick  the manager's model answers everything itself (fast, cheap)\n"
+                               "  team   always plan and delegate", "/mode")
+    m = args[0].lower()
+    if m not in ("auto", "quick", "team"):
+        return office.out.show("system", "Usage: /mode auto|quick|team", "error")
+    office.set_mode(m)
+    office.out.show("system", f"Mode set to {m} (saved).", "/mode")
+
+
+def copy_text(text: str):
+    subprocess.run(config.CLIPBOARD_CMD, input=text, text=True, check=True)
+
+
+@command("copy", "/copy [N|code|all]", "Copy the last answer (or the Nth, the newest file, or the whole session)",
+         aliases=("cp", "y"))
+async def _copy(office, args):
+    from room import render
+    arg = (args[0] if args else "1").lower()
+    if arg == "all":
+        text, what = render(office.room.since(0), show_private=True), "the whole session"
+    elif arg == "code":
+        rows = office.room.outputs(1)
+        if not rows:
+            return office.out.show("system", "No files yet.", "error")
+        text, what = open(rows[0]["path"], encoding="utf-8").read(), rows[0]["path"].rsplit("/", 1)[-1]
+    elif arg.isdigit() and int(arg) >= 1:
+        rows = office.room.answers(int(arg))
+        if len(rows) < int(arg):
+            return office.out.show("system", "No answer that far back." if rows else "No answers yet.", "error")
+        r = rows[int(arg) - 1]
+        text, what = r["content"], f"{r['speaker']}'s answer"
+    else:
+        return office.out.show("system", "Usage: /copy [N|code|all]", "error")
+    try:
+        copy_text(text)
+    except (OSError, subprocess.CalledProcessError) as e:
+        return office.out.show("system", f"Couldn't copy: {e}", "error")
+    office.out.show("system", f"Copied {what} ({len(text):,} characters).", "/copy")
+
+
+def _title(text: str) -> str:
+    return _cut(text.split("\n\n## Attached files")[0], 64)
+
+
+@command("sessions", "/sessions", "Earlier conversations; /resume N picks one up", aliases=("ls",))
+async def _sessions(office, args):
+    rows = office.room.sessions(15)
+    if not rows:
+        return office.out.show("system", "No earlier sessions yet.", "/sessions")
+    lines = []
+    for r in rows:
+        here = "●" if r["id"] == office.room.session_id else " "
+        lines.append(f"{here} #{r['id']:<4}{datetime.fromtimestamp(r['last_ts']):%d %b %H:%M}  "
+                     f"{r['prompts']:>2} req  {(r['manager'] or ''):<7}{_title(r['title'] or '')}")
+    office.out.show("system", "\n".join(lines) + "\n\n/resume N continues one, with its manager's memory.",
+                    "/sessions")
+
+
+@command("resume", "/resume N", "Continue an earlier session where it left off", idle_only=True)
+async def _resume(office, args):
+    if not args or not args[0].lstrip("#").isdigit():
+        return office.out.show("system", "Usage: /resume N   (/sessions lists them)", "error")
+    err = office.resume(int(args[0].lstrip("#")))
+    if err:
+        return office.out.show("system", err, "error")
+    office.out.show("system", f"Resumed session #{office.room.session_id}: {office.prompts} earlier requests. "
+                    "Carry on where you left off.", "/resume")
+
+
+# ---------------- /doctor ----------------
+
+FIXES = {
+    "claude": "curl -fsSL https://claude.ai/install.sh | bash   then run `claude` once to sign in",
+    "agy": "curl -fsSL https://antigravity.google/cli/install.sh | bash   then run `agy` once to sign in",
+    "codex": "brew install --cask codex   then `codex login`",
+    "fm": "needs macOS 27 with Apple Intelligence on; then `sudo fm license`",
+}
+
+
+async def _sh(*argv, stdin=None, timeout=30) -> tuple[int, str]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin else None), timeout)
+        return proc.returncode, out.decode(errors="replace")
+    except (OSError, asyncio.TimeoutError) as e:
+        return 1, str(e) or "timed out"
+
+
+async def _check_login(name: str) -> tuple[bool, str]:
+    a = AGENTS[name]
+    if name == "claude":
+        rc, out = await _sh(a.binary, "auth", "status")
+        ok = '"loggedIn": true' in out
+        return ok, "signed in" if ok else "not signed in: run `claude` and log in"
+    if name == "gpt":
+        rc, out = await _sh(a.binary, "login", "status")
+        return rc == 0, _cut(out, 60) if rc == 0 else "not signed in: run `codex login`"
+    if name == "gemini":
+        q = await a.quota()
+        return bool(q), (q or "not signed in: run `agy` and sign in")
+    if name == "fm":
+        if not shutil.which(a.binary):
+            return a.available, "using bin/fm-ask (Apple's fm CLI not found)"
+        rc, out = await _sh(a.binary, "respond", "--no-stream", "-i", "Reply with one word.",
+                            stdin="Say ok", timeout=90)
+        out = re.sub(r"\x1b\[[0-9;]*m", "", out).strip()
+        if rc == 0 and not out.startswith("Error"):
+            return True, "on-device model answers"
+        return False, _cut(out, 90) + "   (license? run `sudo fm license`)"
+    return a.available, ""
+
+
+async def doctor_report(office) -> tuple[str, bool]:
+    rows: list[tuple[bool | None, str, str]] = []      # None = just information
+    add = lambda ok, label, detail="": rows.append((ok, label, detail))
+    add(sys.version_info >= (3, 11), "python", sys.version.split()[0])
+    try:
+        add(True, "textual", importlib.metadata.version("textual"))
+    except importlib.metadata.PackageNotFoundError:
+        add(False, "textual", "missing: .venv/bin/pip install -r requirements.txt")
+    names = list(AGENTS)
+    logins = await asyncio.gather(*(_check_login(n) if AGENTS[n].available else _none2() for n in names))
+    for n, (ok, detail) in zip(names, logins):
+        a = AGENTS[n]
+        if not a.available:
+            add(False, f"{n} ({a.binary})", "not installed: " + FIXES.get(a.binary, ""))
+        else:
+            add(ok, f"{n} ({a.binary})", detail)
+    p = office.project
+    add(None, "project", f"{p.root}" + (f" · git {p.branch()}" if p.is_git else " · not a git repo (write mode off)"))
+    if p.error:
+        add(False, ".office.toml", p.error)
+    add(None, "test command", p.test_cmd or "none (set `test = \"…\"` in .office.toml, or /test <cmd>)")
+    add(config.VAULT_DIR.parent.is_dir(), "vault", str(config.VAULT_DIR) if config.VAULT_DIR.parent.is_dir()
+        else f"{config.VAULT_DIR.parent} doesn't exist: set VAULT_DIR in config_local.py")
+    add(bool(shutil.which("office")), "office command",
+        shutil.which("office") or "not on PATH: cp bin/office ~/.local/bin/")
+    try:
+        import pypdf  # noqa: F401
+        add(True, "PDF reading", "pypdf")
+    except ImportError:
+        add(False, "PDF reading", "pypdf missing: .venv/bin/pip install pypdf")
+    add(bool(shutil.which("git")), "git", "for write mode, /review and /race")
+    add(bool(shutil.which("sandbox-exec")) or not config.TEST_SANDBOX, "test sandbox",
+        "sandbox-exec" if shutil.which("sandbox-exec") else "sandbox-exec missing: tests run unsandboxed")
+    icon = {True: "✓", False: "✗", None: "·"}
+    lines = [f"{icon[ok]} {label:<18}{detail}" for ok, label, detail in rows]
+    bad = sum(1 for ok, _, _ in rows if ok is False)
+    lines += ["", "All good." if not bad else f"{bad} thing{'s' * (bad > 1)} to fix (✗ above)."]
+    return "\n".join(lines), not bad
+
+
+async def _none2():
+    return False, ""
+
+
+@command("doctor", "/doctor", "Check every CLI, login and setting, and say how to fix what's broken",
+         aliases=("check", "setup"))
+async def _doctor(office, args):
+    office.out.status("checking setup")
+    text, ok = await doctor_report(office)
+    office.out.show("system", text, "/doctor")
+
+
+# ---------------- projects and write mode ----------------
+
+@command("cd", "/cd [folder]", "Show or change the project folder the agents work in", aliases=("project",),
+         idle_only=True)
+async def _cd(office, args):
+    if args:
+        err = office.set_project(os.path.expanduser(" ".join(args)))
+        if err:
+            return office.out.show("system", err, "error")
+    p = office.project
+    dirty = p.dirty() if p.is_git else []
+    s = p.settings
+    lines = [f"project   {p.root}",
+             f"git       {p.branch() + (f' · {len(dirty)} uncommitted' if dirty else ' · clean') if p.is_git else 'no (write mode, /review and /race need git)'}",
+             f"settings  {'.office.toml: ' + ', '.join(sorted(s)) if s else 'none (.office.toml)'}",
+             f"briefs    {', '.join(b for b in project.BRIEF_FILES if (p.root / b).is_file()) or 'none (AGENTS.md / CLAUDE.md)'}",
+             f"tests     {p.test_cmd or 'none'}",
+             f"write     {'ON' if office.write else 'off'}"]
+    if p.error:
+        lines.append(f"error     {p.error}")
+    office.out.show("system", "\n".join(lines), "/cd")
+
+
+@command("write", "/write [on|off]", "Write mode: agents edit their own copy of the repo; you apply what you like",
+         idle_only=True)
+async def _write(office, args):
+    if not args:
+        pend = office.bench.pending if office.bench else {}
+        return office.out.show("system", f"Write mode is {'ON' if office.write else 'off'} in {office.project.root}."
+                               + (f"\nWaiting: " + ", ".join(f"{n} ({c.stat})" for n, c in pend.items()) if pend else "")
+                               + "\n/write on|off", "/write")
+    on = args[0].lower() in ("on", "yes", "true", "1")
+    err = office.set_write(on)
+    if err:
+        return office.out.show("system", err, "error")
+    office.out.show("system", (
+        "Write mode ON. Each agent works in its own git worktree (a private copy of HEAD), so your "
+        "files don't change until you /apply." + (f" Tests: `{office.test_cmd}` runs after every change."
+                                                if office.test_cmd else " Tip: /test <command> so changes get tested.")
+        + (" Note: you have uncommitted changes; agents start from your last commit." if office.project.dirty() else ""))
+        if on else "Write mode off: agents are read-only again.", "/write")
+
+
+def _pending(office):
+    return office.bench.pending if office.bench else {}
+
+
+@command("diff", "/diff [agent]", "Show a change waiting to be applied (or list them)", aliases=("changes",))
+async def _diff(office, args):
+    pend = _pending(office)
+    if not pend:
+        return office.out.show("system", "No changes waiting.", "/diff")
+    name = args[0].lstrip("@").lower() if args else (next(iter(pend)) if len(pend) == 1 else None)
+    if not name:
+        return office.out.show("system", "\n".join(f"{n:<8}{c.stat}" for n, c in pend.items())
+                               + "\n\n/diff <agent> to read one.", "/diff")
+    ch = pend.get(name)
+    if not ch:
+        return office.out.show("system", f"No change from {name}. Waiting: {', '.join(pend)}", "error")
+    text = ch.diff if len(ch.diff) <= 40_000 else ch.diff[:40_000] + "\n…(cut; full diff in Outputs)"
+    office.out.show("system", text or "(empty)", f"/diff {name} · {ch.stat}")
+
+
+@command("apply", "/apply [agent]", "Apply a waiting change to your files (not committed)", idle_only=True)
+async def _apply(office, args):
+    try:
+        msg = office.apply(args[0].lstrip("@").lower() if args else None)
+    except RuntimeError as e:
+        return office.out.show("system", str(e), "error")
+    office.out.show("system", msg + " /review to have another model check it.", "/apply")
+
+
+@command("reject", "/reject [agent]", "Drop a waiting change (or all of them)", aliases=("drop",), idle_only=True)
+async def _reject(office, args):
+    try:
+        msg = office.reject(args[0].lstrip("@").lower() if args and args[0] != "all" else None)
+    except RuntimeError as e:
+        return office.out.show("system", str(e), "error")
+    office.out.show("system", msg, "/reject")
+
+
+@command("test", "/test [command]", "Run the project's tests, or set the test command for this session",
+         idle_only=True)
+async def _test(office, args):
+    if args:
+        office.project.settings["test"] = " ".join(args)
+        office.out.refresh()
+        return office.out.show("system", f"Test command for this session: `{office.test_cmd}`. To keep it, add "
+                               f"test = \"{office.test_cmd}\" to {office.project.root}/.office.toml.", "/test")
+    if not office.test_cmd:
+        return office.out.show("system", "No test command. /test <command>, or test = \"…\" in .office.toml.",
+                               "error")
+    office.out.status(f"running {office.test_cmd}")
+    status, tail, secs = await project.run_tests(office.test_cmd, office.project.root)
+    office.out.show("system", f"{'✓ passed' if status == 'passed' else '✗ ' + status} in {secs:.0f}s\n\n{tail}",
+                    "/test" if status == "passed" else "error")
+
+
+@command("review", "/review [agent…] [ref]", "Another model reviews your uncommitted changes (or a ref, or the last commit)",
+         models=True)
+async def _review(office, args):
+    agents = [a.lstrip("@").lower() for a in args if a.lstrip("@").lower() in AGENTS]
+    refs = [a for a in args if a.lstrip("@").lower() not in AGENTS]
+    bad = [a for a in agents if a not in office.roster]
+    if bad:
+        return office.out.show("system", f"Not available: {', '.join(bad)}", "error")
+    try:
+        await office.review(agents, refs[0] if refs else None)
+    except RuntimeError as e:
+        office.out.show("system", str(e), "error")
+
+
+@command("race", "/race <task>", "Best of 3: every agent tries the task in its own copy; tests pick the winner",
+         models=True, aliases=("best",))
+async def _race(office, args):
+    if not args:
+        return office.out.show("system", "Usage: /race <task>   (needs a git project; /cd into one)", "error")
+    await office.race(" ".join(args))
+
+
+# keep the menu tidy: housekeeping commands last
+for _name in ("clear", "end", "quit"):
+    REGISTRY[_name] = REGISTRY.pop(_name)

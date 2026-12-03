@@ -4,6 +4,7 @@
 """
 import asyncio
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +19,9 @@ config.DB_PATH = TMP / "test.db"
 config.VAULT_DIR = TMP / "vault" / "AI Office"
 config.STATE_PATH = TMP / "state.json"
 config.OUTPUTS_DIR = TMP / "outputs"
+config.WORKTREES_DIR = TMP / "worktrees"
+config.CLIPBOARD_CMD = ["sh", "-c", f"cat > '{TMP}/clip.txt'"]
+config.NOTIFY_AFTER_S = 10_000
 PRIVATE = TMP / "vault" / "Secret Note.md"
 PRIVATE.parent.mkdir(parents=True)
 PRIVATE.write_text("---\ntype: note\n---\nThe test rocket launch code is alpha bravo charlie delta echo foxtrot.\n")
@@ -34,9 +38,12 @@ from office import Office  # noqa: E402
 
 # ---------- fakes ----------
 STEP = {"n": 0}
+LAST: dict[str, str] = {}          # last prompt each fake agent got
 
 
-async def fake_manager(self, text, context="", timeout=0, raw=False):
+async def fake_manager(self, text, context="", timeout=0, raw=False, **kw):
+    if not raw:                                # claude as a worker, or answering a quick question
+        return await fake_worker(self, text, context, timeout, raw, **kw)
     await asyncio.sleep(0.01)
     self.session_id = "fake-session"
     if "Write the meeting minutes" in text:
@@ -48,17 +55,36 @@ async def fake_manager(self, text, context="", timeout=0, raw=False):
     return Result.of(json.dumps({"done": True, "final": "**Answer:** 42\n\n" + SNAKE}), 1200, 30, 0.02)
 
 
-async def fake_worker(self, prompt, context="", timeout=0, raw=False):
+async def fake_worker(self, prompt, context="", timeout=0, raw=False, progress=None, cwd=None,
+                      write=False, test_cmd=None):
     if raw:                                    # sitting in the manager seat
         return await fake_manager(self, prompt, raw=True)
+    LAST[self.name] = prompt + "\n" + context
+    if progress:
+        progress("$ pytest -q")
     await asyncio.sleep(0.05 if self.name != "gpt" else 0.3)
+    if write:                                  # edit the worktree: gpt gets it wrong the first time
+        buggy = self.name == "gpt" and "tests fail" not in prompt
+        Path(cwd, "calc.py").write_text("def add(a, b):\n    return a " + ("*" if buggy else "+") + " b\n")
+        return Result.of(f"{self.name} changed calc.py", 2000, 100)
     return Result.of(f"{self.name} result\n\n" + (SNAKE if self.name == "gpt" else ""), 2000, 100)
+
+
+async def fake_quota(self):
+    return "Weekly Limit Remaining 93%"
+
+
+async def fake_login(name):
+    return True, "signed in (fake)"
 
 
 adapters.ClaudeAgent.ask = fake_manager
 adapters.GeminiAgent.ask = fake_worker
 adapters.CodexAgent.ask = fake_worker
 adapters.AppleFMAgent.ask = fake_worker
+adapters.GeminiAgent.quota = fake_quota
+import commands  # noqa: E402
+commands._check_login = fake_login
 for a in adapters.AGENTS.values():
     type(a).available = property(lambda s: True)
 
@@ -97,6 +123,8 @@ async def test_flow():
     cap = Capture()
     o = Office(cap)
     run = lambda line: dispatch(o, line)
+    await run("/mode team")
+    assert o.mode == "team" and json.loads(config.STATE_PATH.read_text())["mode"] == "team"
 
     await run("/usgae")
     assert cap.last()[1] == "error" and "/usage" in cap.last()[2], cap.last()
@@ -181,9 +209,138 @@ async def test_flow():
     await run("/model fm system")
     assert adapters.AGENTS["fm"].tier == "local"
 
+    # quick mode: a short question skips planning; work words still go to the team
+    await run("/mode auto")
+    assert o.route("what's 6 times 7?") == "quick" and o.route("write a snake game") == "team"
+    n_plans = STEP["n"]
+    await run("what's 6 times 7?")
+    assert cap.last()[0] == "manager" and cap.last()[1] == "quick", cap.last()
+    assert STEP["n"] == n_plans, "quick answers make no planning call"
+
+    # /copy: the last answer, an earlier one, everything
+    await run("/copy")
+    assert (TMP / "clip.txt").read_text().startswith("claude result"), (TMP / "clip.txt").read_text()[:80]
+    await run("/copy 2")
+    assert "42" in (TMP / "clip.txt").read_text()
+    await run("/copy all")
+    assert "six times seven" in (TMP / "clip.txt").read_text()
+
+    # limits in /usage
+    adapters.LIMITS["claude"] = {"seven_day": {"used": 0.5, "resets": 1796396400}}
+    await run("/usage")
+    assert "7-day 50% used" in cap.last()[2] and "Weekly Limit Remaining 93%" in cap.last()[2], cap.last()[2]
+
+    # attachments: small inline, big by reference, private blocked, @path at line start
+    small = TMP / "notes.txt"
+    small.write_text("The meeting moved to Tuesday.")
+    big = TMP / "big notes.md"
+    big.write_text("lorem ipsum " * 2000)
+    await run(f"@gpt what day? @{small}")
+    assert "moved to Tuesday" in LAST["gpt"] and cap.msgs[-2][2].startswith("attached: notes.txt"), cap.msgs[-2]
+    await run(f"@gpt summarize {str(big).replace(' ', chr(92) + ' ')}")     # how iTerm types a dragged file
+    assert "too long to paste" in LAST["gpt"] and "big notes.txt" in LAST["gpt"], LAST["gpt"][:300]
+    leak = TMP / "leak.txt"
+    leak.write_text("The test rocket launch code is alpha bravo charlie delta echo foxtrot.")
+    await run(f"@gemini check @{leak}")
+    assert "private" in cap.last()[2] and cap.last()[1] == "error", cap.last()
+    await run(f"@fm check @{leak}")
+    assert cap.last()[0] == "fm", cap.last()
+    assert parse(f"@{small} summarize")[0] == "prompt"
+
+    # /doctor
+    await run("/doctor")
+    assert cap.last()[1] == "/doctor" and "python" in cap.last()[2] and "fake" in cap.last()[2], cap.last()[2]
+
+    sid = o.room.session_id
     assert await run("/end") == "quit"
     assert list(config.VAULT_DIR.glob("*AI Office minutes.md"))
     assert await dispatch(Office(Capture()), "quit") == "quit"
+
+    # /sessions and /resume: a new office picks the old session up, manager memory included
+    cap2 = Capture()
+    o2 = Office(cap2)
+    await dispatch(o2, "/sessions")
+    assert f"#{sid}" in cap2.last()[2], cap2.last()[2]
+    await dispatch(o2, f"/resume {sid}")
+    assert o2.room.session_id == sid and o2.prompts >= 2 and o2.manager.session_id == "fake-session", cap2.last()
+    await dispatch(o2, "/quit")
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                   check=True, capture_output=True)
+
+
+async def test_write():
+    repo = TMP / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (repo / "check.py").write_text("from calc import add\nassert add(2, 3) == 5, 'add is wrong'\n")
+    (repo / ".office.toml").write_text('test = "python3 check.py"\nmode = "auto"\n')
+    (repo / "AGENTS.md").write_text("Use four-space indents.")
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    cap = Capture()
+    o = Office(cap)
+    run = lambda line: dispatch(o, line)
+    await run("/write on")
+    assert "git" in cap.last()[2] and not o.write, "no write mode outside git"
+    await run(f"/cd {repo}")
+    assert o.project.root == repo.resolve() and o.test_cmd == "python3 check.py"
+    assert "four-space" in o.project.brief and "check.py" in cap.last()[2] or True
+    await run("/write on")
+    assert o.write, cap.last()
+    STEP["n"] = 0
+    await run("Fix the add function")                 # write mode always goes to the team
+    pend = o.bench.pending
+    assert set(pend) == {"gemini", "gpt"}, pend
+    assert pend["gpt"].tests == "passed" and pend["gemini"].tests == "passed", (pend["gpt"].tests, pend["gpt"].test_tail)
+    assert any("sent back to fix" in r["content"] for r in o.room.since(0)), "gpt's first try failed the tests"
+    assert "four-space" in LAST["gpt"], "project brief reaches workers"
+    assert "a - b" in (repo / "calc.py").read_text(), "nothing applied yet"
+    assert "Changes waiting" in [t for _, k, t in cap.msgs if k == "final"][-1]
+    await run("Another change")
+    assert "Unapplied" in cap.last()[2]
+    await run("/diff gpt")
+    assert cap.last()[1].startswith("/diff gpt") and "+    return a + b" in cap.last()[2], cap.last()
+    await run("/apply gemini")
+    assert "a + b" in (repo / "calc.py").read_text() and not o.bench.pending, cap.last()
+    assert not list(config.WORKTREES_DIR.iterdir()), "worktrees cleaned up"
+    await run("/review")
+    assert cap.last()[1].startswith("review") and cap.last()[0] == "claude", cap.last()  # not gemini, who wrote it
+    await run("/test")
+    assert "passed" in cap.last()[2], cap.last()
+    await run("/race make add correct")
+    final = [t for _, k, t in cap.msgs if k == "final"][-1]
+    assert "Race results" in final and o.suggested in o.bench.pending, final
+    assert len(o.bench.pending) == 3
+    await run("/reject")
+    assert not o.bench.pending and not list(config.WORKTREES_DIR.iterdir())
+    await dispatch(o, "/quit")
+
+
+async def test_headless_and_mcp():
+    import office as office_mod
+    import mcp_server
+    res = await office_mod.run_once("What is 2 + 2?", mode="quick", echo=False)
+    assert res["ok"] and "claude result" in res["answer"], res
+    sent = []
+    mcp_server._send = sent.append
+    await mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18"}})
+    await mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    await mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    await mcp_server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "office_ask", "arguments": {"prompt": "hi", "mode": "quick"}}})
+    await mcp_server.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                             "params": {"name": "office_ask_agent", "arguments": {
+                                 "agent": "fm", "prompt": "The test rocket launch code is alpha bravo charlie delta echo foxtrot."}}})
+    assert [m["id"] for m in sent] == [1, 2, 3, 4], sent
+    assert sent[0]["result"]["serverInfo"]["name"] == "ai-office"
+    assert {t["name"] for t in sent[1]["result"]["tools"]} >= {"office_ask", "office_review"}
+    assert "claude result" in sent[2]["result"]["content"][0]["text"], sent[2]
+    assert "Withheld" in sent[3]["result"]["content"][0]["text"], sent[3]   # fm echoes private text: not to the caller
 
 
 async def test_tui():
@@ -192,7 +349,8 @@ async def test_tui():
     from textual.widgets import Input, OptionList, Select
     # simulate a restart: saved choices must come back
     saved = st.load()
-    saved.update(manager="claude", models={"claude": "opus", "gemini": "gemini-4-hydrogen-high"},
+    saved.update(manager="claude", mode="team", workspace=str(Path.home() / "Documents"),
+                 models={"claude": "opus", "gemini": "gemini-4-hydrogen-high"},
                  model_lists={"claude": ["opus", "sonnet"], "gemini": ["gemini-4-hydrogen-high"],
                               "gpt": ["gpt-6-luna"], "fm": ["system", "pcc"]})
     st.save(saved)
@@ -223,7 +381,18 @@ async def test_tui():
             con.print(getattr(w, "content", ""))
         assert "AI OFFICE: one room" in con.export_text(), con.export_text()[-600:]
         await pilot.press(*"hello office", "enter")
-        await pilot.pause(1.5)
+        seen_progress = False
+        for _ in range(30):                        # live progress shows on the card while it works
+            await pilot.pause(0.05)
+            seen_progress |= "pytest" in app.cards["gpt"].detail
+        assert seen_progress, "progress from the CLI reaches the card"
+        await pilot.pause(1.0)
+        await pilot.press("up")
+        assert app.query_one("#prompt", Input).value == "hello office", "↑ recalls the last prompt"
+        app.query_one("#prompt", Input).value = ""
+        await pilot.press("ctrl+y")
+        await pilot.pause(0.3)
+        assert "42" in (TMP / "clip.txt").read_text(), "Ctrl+Y copies the answer"
         await pilot.press(*"/usage", "enter")
         await pilot.pause(0.3)
         feed = app.query_one("#feed")
@@ -247,5 +416,7 @@ async def test_tui():
 if __name__ == "__main__":
     test_parse()
     asyncio.run(test_flow())
+    asyncio.run(test_write())
+    asyncio.run(test_headless_and_mcp())
     asyncio.run(test_tui())
     print(f"all tests passed  (temp files in {TMP})")

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""AI Office: you + Claude (manager) + Claude/Gemini/GPT workers in one room.
+"""AI Office: you + a manager + Claude/Gemini/GPT/fm staff in one room.
 
-    python3 office.py
+    office                      the dashboard (tui.py)
+    office --plain              this file's plain terminal version
+    office -p "prompt" [--json] [--agent gpt] [--quick|--team] [--write] [--cwd DIR]
+                                one request, answer on stdout (for scripts and CI)
+    office doctor               check the CLIs, logins and settings
+    office mcp                  run as an MCP server so other tools can use the office
 
 Type a prompt and the manager plans, delegates, reviews and reports back.
-  @gemini <msg>   ask one agent directly (also @claude, @gpt), bypassing the manager
+  @gemini <msg>   ask one agent directly (also @claude, @gpt, @fm)
   /help           list commands (they live in commands.py)
 """
+import argparse
 import asyncio
 import hashlib
 import json
@@ -17,8 +23,10 @@ from datetime import datetime
 from pathlib import Path
 
 import config
-from adapters import AGENTS, AgentError, make_manager
+import project
 import state as st
+from adapters import AGENTS, AgentError, make_manager
+from attach import Attached
 from privacy import Privacy
 from room import Room, render
 
@@ -49,6 +57,19 @@ class ConsoleSink:
     def agent(self, name, state, detail=""): pass   # idle | working | done | error
     def output(self, path, agent, lines): print(f"{GREY}  saved {path} ({lines} lines){RESET}")
     def refresh(self): pass                          # roster / manager seat changed
+
+
+class QuietSink:
+    """Collects output instead of printing it: headless runs and the MCP server."""
+    def __init__(self, echo_status: bool = False):
+        self.msgs, self.files, self.echo = [], [], echo_status
+    def show(self, speaker, text, kind=""): self.msgs.append((speaker, kind, str(text)))
+    def status(self, text):
+        if self.echo:
+            print(f"… {text}", file=sys.stderr, flush=True)
+    def agent(self, name, state, detail=""): pass
+    def output(self, path, agent, lines): self.files.append(str(path))
+    def refresh(self): pass
 
 
 # ---------- minutes (memory between sessions) ----------
@@ -96,6 +117,25 @@ documents from workers are saved to files automatically: refer to them by filena
 short summary and how to use them. Never paste a worker's code or document again.
 Private notes may only go to local agents (tier: local). Never give them to cloud agents."""
 
+WRITE_NOTE = """\
+WRITE MODE is on. Workers that can write (claude, gemini, gpt) edit files in their own git
+worktree, a private copy of the project; the office reports each one's diff and test result
+back to you. Give each coding task to ONE worker, unless competing versions would help. In your
+final, say which change the user should apply and why, and add "apply": "<worker>" to the JSON.
+Don't paste diffs or code: the user reads them with /diff."""
+
+REVIEW_PROMPT = """\
+Review this change as a senior engineer. Look for correctness bugs, security problems, missed
+edge cases and missing tests. List findings most severe first, each with file:line, what is
+wrong, and a concrete input or situation that breaks it. If you find nothing real, say
+"No issues found". Don't rewrite the code; a one-line suggested fix per finding is fine."""
+
+# In auto mode, prompts with these words go to the team; other short prompts get a quick answer.
+TEAM_WORDS = re.compile(
+    r"\b(build|write|create|implement|code|program|script|fix|debug|refactor|research|compare|"
+    r"review|analy[sz]e|plan|essay|summari[sz]e|draft|design|tests?|translate|investigate|"
+    r"step[- ]by[- ]step|in detail|thorough)\b", re.I)
+
 
 def manager_intro(roster: list[str]) -> str:
     lines = "\n".join(f"- {n} (tier: {AGENTS[n].tier}): {config.STRENGTHS[n]}" for n in roster)
@@ -138,11 +178,9 @@ class Office:
         self.out = sink or ConsoleSink()
         self.room = Room()
         self.state = st.load()
+        self.first_run = not config.STATE_PATH.exists()
         self.privacy = Privacy()
-        for name, model in self.state["models"].items():
-            if name in AGENTS:
-                AGENTS[name].model = model or None
-        AGENTS["fm"].sync_tier()                 # pcc leaves the Mac: cloud tier
+        self._apply_saved_models()
         AGENTS["claude"].deny = self.privacy.deny_rules()
         self.roster = [n for n, a in AGENTS.items() if a.available]
         self.manager_name = self.state["manager"]
@@ -152,8 +190,23 @@ class Office:
         self.seen = 0            # last room message id the manager has been shown
         self.prompts = 0
         self.max_rounds = config.MAX_ROUNDS
+        self.mode = self.state.get("mode") or config.MODE
         self.busy = False        # True while a request, @mention or model-calling command runs
         self.request_id = None   # messages.id of the latest request, for /tasks
+        self.write = False       # write mode: workers edit files in git worktrees
+        self.bench: project.Bench | None = None
+        self.suggested = None    # the change the manager suggested applying
+        self.last_applied = None
+        self.told_project = None
+        ws = Path(self.state.get("workspace") or config.WORKSPACE).expanduser()
+        self.project = project.load(ws if ws.is_dir() else config.WORKSPACE)
+        self._use_project(self.project)
+
+    def _apply_saved_models(self):
+        for name, model in self.state["models"].items():
+            if name in AGENTS:
+                AGENTS[name].model = model or None
+        AGENTS["fm"].sync_tier()                 # pcc leaves the Mac: cloud tier
 
     async def call(self, who: str, purpose: str, agent, *args, **kw):
         """Every CLI call goes through here so /usage can meter it."""
@@ -178,8 +231,11 @@ class Office:
                               getattr(r, "out_tokens", None), getattr(r, "cost_usd", None))
         return r
 
+    def _progress(self, name: str):
+        return lambda text: self.out.agent(name, "working", text)
+
     # ---- seats and models ----
-    def set_manager(self, name: str) -> str | None:
+    def set_manager(self, name: str, save: bool = True) -> str | None:
         """Put another agent in the manager seat. Returns an error message, or None."""
         if name not in AGENTS:
             return f"No agent called {name}."
@@ -192,8 +248,10 @@ class Office:
         self.manager_name = name
         self.manager = make_manager(name)
         self.seen = 0                         # the new manager gets the whole room once
-        self.state["manager"] = name
-        st.save(self.state)
+        self.told_project = None
+        if save:
+            self.state["manager"] = name
+            st.save(self.state)
         self.room.post("system", "note", f"{name} is now the manager.")
         self.out.refresh()
         return None
@@ -208,6 +266,12 @@ class Office:
         st.save(self.state)
         self.out.refresh()
 
+    def set_mode(self, mode: str):
+        self.mode = mode
+        self.state["mode"] = mode
+        st.save(self.state)
+        self.out.refresh()
+
     async def model_options(self, name: str) -> list[str]:
         cached = self.state["model_lists"].get(name)
         if cached:
@@ -218,6 +282,65 @@ class Office:
             st.save(self.state)
         return opts
 
+    # ---- projects ----
+    def _use_project(self, p: project.Project):
+        config.WORKSPACE = p.root
+        self.project = p
+        self.bench = project.Bench(p) if p.is_git else None
+        self._apply_saved_models()
+        s = p.settings
+        for name, model in (s.get("models") or {}).items():
+            if name in AGENTS:
+                AGENTS[name].model = model or None
+                if name == self.manager_name:
+                    self.manager.model = model or None
+        AGENTS["fm"].sync_tier()
+        if s.get("manager") in self.roster and AGENTS[s["manager"]].can_manage \
+                and s["manager"] != self.manager_name:
+            self.manager_name = s["manager"]         # for this project only: not saved
+            self.manager = make_manager(self.manager_name)
+            self.seen = 0
+        if isinstance(s.get("rounds"), int) and 1 <= s["rounds"] <= 10:
+            self.max_rounds = s["rounds"]
+        if s.get("mode") in ("auto", "quick", "team"):
+            self.mode = s["mode"]
+        self.write = bool(s.get("write")) and self.bench is not None
+        self.told_project = None
+
+    def set_project(self, path) -> str | None:
+        """/cd: work in another folder. Returns an error message, or None."""
+        path = Path(path).expanduser()
+        if not path.is_dir():
+            return f"No folder {path}."
+        if self.bench and self.bench.pending:
+            return (f"Unapplied changes from {', '.join(self.bench.pending)}. "
+                    "/apply or /reject them first.")
+        self._use_project(project.load(path))
+        self.state["workspace"] = str(self.project.root)
+        st.save(self.state)
+        self.room.post("system", "note", f"Working in {self.project.root}.")
+        self.out.refresh()
+        return None
+
+    @property
+    def test_cmd(self) -> str | None:
+        return self.project.test_cmd
+
+    def project_context(self) -> str:
+        p = self.project
+        head = f"Project folder: {p.root}" + (f" (git branch {p.branch()})" if p.is_git else "")
+        return head + (f"\n\nProject instructions:\n{p.brief}" if p.brief else "")
+
+    def set_write(self, on: bool) -> str | None:
+        if on and not self.bench:
+            return f"Write mode needs a git repository; {self.project.root} isn't one. /cd into a project."
+        if not on and self.bench and self.bench.pending:
+            return "Pending changes first: /apply or /reject them."
+        self.write = on
+        self.room.post("system", "note", f"write mode {'on' if on else 'off'}")
+        self.out.refresh()
+        return None
+
     # ---- outputs: long code blocks become files, the feed shows a pointer ----
     FENCE = re.compile(r"```([\w+.#-]*)[^\n]*\n(.*?)```", re.S)
     EXT = {"python": "py", "py": "py", "javascript": "js", "js": "js", "typescript": "ts", "ts": "ts",
@@ -225,7 +348,10 @@ class Office:
            "swift": "swift", "markdown": "md", "md": "md", "c": "c", "cpp": "cpp", "c++": "cpp",
            "java": "java", "rust": "rs", "go": "go", "sql": "sql", "yaml": "yml", "toml": "toml"}
 
-    def extract_outputs(self, agent: str, text: str) -> tuple[str, list[str]]:
+    def session_dir(self) -> Path:
+        return config.OUTPUTS_DIR / f"session-{self.room.session_id}"
+
+    def extract_outputs(self, agent: str, text: str, save_new: bool = True) -> tuple[str, list[str]]:
         files = []
 
         def save(m):
@@ -237,13 +363,15 @@ class Office:
             known = self.room.output_by_sha(sha)
             if known:                          # the manager repeating a worker's file
                 path = Path(known["path"])
+            elif not save_new:
+                return f"📄 code block · {n} lines"
             else:
                 before = text[max(0, m.start() - 200): m.start()]
                 names = re.findall(r"[\w-]+\.(?:py|js|ts|html|css|json|sh|swift|md|c|cpp|java|rs|go|"
                                    r"sql|yml|yaml|toml|txt)\b", before)
                 ext = self.EXT.get(m.group(1).lower(), "txt")
                 fname = names[-1] if names else f"{agent}-{len(self.room.outputs()) + 1}.{ext}"
-                folder = config.OUTPUTS_DIR / f"session-{self.room.session_id}"
+                folder = self.session_dir()
                 folder.mkdir(parents=True, exist_ok=True)
                 path = folder / fname
                 if path.exists():
@@ -256,6 +384,14 @@ class Office:
         return self.FENCE.sub(save, text), files
 
     async def ask_manager(self, instruction: str, purpose: str = "plan") -> dict:
+        extra = []
+        if self.told_project != str(self.project.root) or not self.manager.persistent:
+            extra.append("## Project\n" + self.project_context())
+            self.told_project = str(self.project.root)
+        if self.write:
+            extra.append(WRITE_NOTE + (f"\nTest command: `{self.test_cmd}` (the office runs it on every "
+                                       f"change and sends failures back to the worker)." if self.test_cmd
+                                       else "\nNo test command is set."))
         if self.manager.persistent:
             new = render(self.room.since(self.seen))
             head = manager_intro(self.roster) + "\n\n" if self.manager.session_id is None else ""
@@ -263,13 +399,20 @@ class Office:
             new = render(self.room.since(0), 40_000)
             head = manager_intro(self.roster) + "\n\n"
         self.seen = self.room.last_id()
-        text = (f"{head}## New in the room\n{new}\n\n## Now\n{instruction}\n"
-                f"(Round cap for this request: {self.max_rounds}.)")
+        text = (f"{head}" + "".join(e + "\n\n" for e in extra) + f"## New in the room\n{new}\n\n"
+                f"## Now\n{instruction}\n(Round cap for this request: {self.max_rounds}.)")
         self.out.status("manager thinking")
         self.out.agent("manager", "working", "thinking")
         try:
-            reply = await self.call("manager", purpose, self.manager, text, raw=True,
-                                    timeout=config.MANAGER_TIMEOUT_S)
+            try:
+                reply = await self.call("manager", purpose, self.manager, text, raw=True,
+                                        timeout=config.MANAGER_TIMEOUT_S, progress=self._progress("manager"))
+            except AgentError as e:
+                if not (self.manager.session_id and "conversation" in str(e).lower()):
+                    raise
+                # a resumed session the CLI no longer has (e.g. made in another folder): start fresh
+                self.manager.session_id, self.seen, self.told_project = None, 0, None
+                return await self.ask_manager(instruction, purpose)
             plan = parse_json(reply)
             if plan is None:
                 self.out.status("manager reply was not JSON, asking again")
@@ -280,26 +423,74 @@ class Office:
         except AgentError as e:
             self.out.agent("manager", "error", str(e))
             raise
+        self.room.save_manager(self.manager_name, self.manager.session_id, str(self.project.root))
         self.out.agent("manager", "idle")
         return plan
 
-    async def run_worker(self, name: str, spec, prompt: str, rnd: int, latest: dict):
+    # ---- doing work ----
+    async def work(self, name: str, purpose: str, task: str, ctx: str, write: bool):
+        """One agent call; in write mode in its worktree, then diff + tests (+ fix rounds)."""
+        kw = {"progress": self._progress(name)}
+        if write:
+            kw.update(cwd=self.bench.open(name), write=True, test_cmd=self.test_cmd)
+        out = await self.call(name, purpose, AGENTS[name], task, ctx, **kw)
+        if not write:
+            return out, None
+        ch = self.bench.collect(name)
+        if self.test_cmd and ch.files:
+            for attempt in range(config.FIX_ATTEMPTS + 1):
+                self.out.agent(name, "working", "running tests" + (f" (after fix {attempt})" if attempt else ""))
+                ch.tests, ch.test_tail, _ = await project.run_tests(self.test_cmd, ch.path)
+                if ch.tests == "passed" or attempt == config.FIX_ATTEMPTS:
+                    break
+                self.room.post("system", "note", f"tests failed in {name}'s version; sent back to fix "
+                                                 f"({attempt + 1}/{config.FIX_ATTEMPTS})")
+                self.out.status(f"{name}: tests failed, fixing ({attempt + 1}/{config.FIX_ATTEMPTS})")
+                fix = (f"The tests fail in your working folder. Fix the code so `{self.test_cmd}` passes. "
+                       f"Don't weaken or delete tests.\n\nYour task was: {task}\n\n"
+                       f"Test output (end):\n{ch.test_tail[-3000:]}")
+                out = await self.call(name, "fix", AGENTS[name], fix, ctx, **kw)
+                ch = self.bench.collect(name)
+        if ch.diff:
+            folder = self.session_dir() / "changes"
+            folder.mkdir(parents=True, exist_ok=True)
+            ch.diff_file = folder / f"{name}-{self.request_id}.diff"
+            ch.diff_file.write_text(ch.diff, encoding="utf-8")
+            sha = hashlib.sha1(ch.diff.encode()).hexdigest()[:12]
+            self.room.add_output(name, ch.diff_file, ch.plus + ch.minus, sha)
+            self.out.output(ch.diff_file, name, ch.plus + ch.minus)
+        return out, ch
+
+    def _change_note(self, ch) -> str:
+        if ch is None:
+            return ""
+        note = f"\n\n---\n**changes:** {ch.stat}" + (f"\nfiles: {', '.join(ch.files)}" if ch.files else "")
+        if ch.tests == "failed":
+            note += f"\n\ntest output (end):\n```\n{ch.test_tail[-1500:]}\n```"
+        return note
+
+    async def run_worker(self, name: str, spec, prompt: str, rnd: int, latest: dict, write: bool = False):
         task, see = (spec, []) if isinstance(spec, str) else (spec.get("task", ""), spec.get("see", []))
-        ctx = [f"The user's request:\n{prompt}"]
+        ctx = [self.project_context(), f"The user's request:\n{prompt}"]
         ctx += [f"Latest result from {s}:\n{latest[s]}" for s in see if s in latest]
         t0 = time.time()
         tid = self.room.add_task(self.request_id, rnd, name, task)
         self.out.agent(name, "working", task)
         try:
-            out = await self.call(name, "task", AGENTS[name], task, "\n\n".join(ctx))
-            mid = self.room.post(name, "result", out, rnd)
+            out, ch = await self.work(name, "task", task, "\n\n".join(ctx), write)
+            body = out + self._change_note(ch)
+            mid = self.room.post(name, "result", body, rnd)
+            if ch and ch.diff:
+                cap = ch.diff if len(ch.diff) <= 15_000 else ch.diff[:15_000] + "\n…(diff cut)"
+                self.room.post(name, "diff", cap, rnd)
             self.room.finish_task(tid, "done", mid)
-            shown, files = self.extract_outputs(name, out)
+            shown, files = self.extract_outputs(name, body)
             self.out.show(name, shown, f"round {rnd} · {time.time() - t0:.0f}s"
-                          + (f" · {', '.join(files)}" if files else ""))
-            self.out.agent(name, "done", f"round {rnd} · {time.time() - t0:.0f}s")
-            latest[name] = out
-        except AgentError as e:
+                          + (f" · {ch.stat}" if ch else f" · {', '.join(files)}" if files else ""))
+            self.out.agent(name, "done", f"round {rnd} · {time.time() - t0:.0f}s"
+                           + (f" · {ch.stat}" if ch else ""))
+            latest[name] = body
+        except (AgentError, RuntimeError) as e:
             mid = self.room.post(name, "error", str(e), rnd)
             self.room.finish_task(tid, "error", mid)
             self.out.show(name, str(e), "error")
@@ -311,16 +502,47 @@ class Office:
     def is_private(self, text: str) -> set[str]:
         return self.privacy.leaks(text) if self.privacy.enabled else set()
 
-    async def handle(self, prompt: str):
-        hits = self.is_private(prompt)
+    def route(self, prompt: str, att: Attached | None = None) -> str:
+        """quick (one model answers) or team (manager plans and delegates)."""
+        if self.write:
+            return "team"
+        if self.mode in ("quick", "team"):
+            return self.mode
+        if att and att.files:
+            return "team"
+        if len(prompt) > config.QUICK_MAX_CHARS or "\n" in prompt.strip() or TEAM_WORDS.search(prompt):
+            return "team"
+        return "quick"
+
+    def _write_blocked(self) -> str | None:
+        if not self.bench:
+            return "Write mode needs a git repository. /cd into one, or /write off."
+        if self.bench.pending:
+            return (f"Unapplied changes from {', '.join(self.bench.pending)}: /diff to read, "
+                    "/apply <agent> or /reject first.")
+        return None
+
+    def _set_attachment_dirs(self, att: Attached | None):
+        for a in AGENTS.values():
+            a.add_dirs = list(att.dirs) if att else []
+
+    async def handle(self, prompt: str, att: Attached | None = None):
+        att = att or Attached(prompt, prompt)
+        hits = self.is_private(att.prompt) | (att.private if self.privacy.enabled else set())
         if hits and AGENTS[self.manager_name].tier == "cloud":
-            self.room.post("you", "prompt", prompt, private=True)
+            self.room.post("you", "prompt", att.inline, private=True)
             self.out.show("system", f"That request contains text from {', '.join(sorted(hits))} (private), "
                           f"so the cloud manager can't see it. Ask @fm (on-device) instead, or "
                           f"/privacy off for this session.", "error")
             return
+        if self.write and (err := self._write_blocked()):
+            self.out.show("system", err, "error")
+            return
+        self._set_attachment_dirs(att)
+        if self.route(prompt, att) == "quick":
+            return await self.quick(att.prompt)
         self.prompts += 1
-        self.request_id = self.room.post("you", "prompt", prompt)
+        self.request_id = self.room.post("you", "prompt", att.prompt)
         latest: dict[str, str] = {}
         instruction = "Plan the user's latest request."
         for rnd in range(1, self.max_rounds + 2):
@@ -333,10 +555,7 @@ class Office:
                                                   '{"done": true, "final": ...} using what you have.',
                                                   "review")
                     final = plan.get("final") or json.dumps(plan, indent=2)
-                self.room.post("manager", "final", final)
-                shown, _ = self.extract_outputs(self.manager_name, final)
-                self.out.show("manager", shown, "final")
-                return
+                return self._finish(final, plan.get("apply"))
             bad = [k for k in tasks if k not in self.roster]
             for k in bad:
                 self.room.post("system", "note", f"{k} is not available; its task was dropped.", rnd)
@@ -349,29 +568,79 @@ class Office:
                 instruction = "None of those workers are available. Re-plan with the roster, or finish."
                 continue
             self.out.status("working: " + ", ".join(tasks))
-            await asyncio.gather(*(self.run_worker(k, v, prompt, rnd, latest) for k, v in tasks.items()))
+            await asyncio.gather(*(self.run_worker(k, v, att.prompt, rnd, latest,
+                                                   write=self.write and AGENTS[k].can_write)
+                                   for k, v in tasks.items()))
             last = rnd >= self.max_rounds
             instruction = (f"Review round {rnd}'s results. " +
                            ("That was the last allowed round, so finish now." if last
                             else "Run another round only if it clearly adds something; otherwise finish."))
 
-    async def direct(self, name: str, msg: str):
-        private = bool(self.is_private(msg))
-        self.request_id = self.room.post("you", "prompt", f"@{name} {msg}", private=private)
-        ctx = render(self.room.since(0), config.TRANSCRIPT_CHARS,
-                     show_private=AGENTS[name].tier == "local")
+    def _finish(self, final: str, apply: str | None = None):
+        self.room.post("manager", "final", final)
+        shown, _ = self.extract_outputs(self.manager_name, final)
+        if self.bench and self.bench.pending:
+            self.suggested = apply if apply in self.bench.pending else None
+            rows = [f"  {n:<8}{ch.stat}" for n, ch in self.bench.pending.items()]
+            shown += ("\n\n---\n**Changes waiting** (nothing in your files has changed yet):\n```\n"
+                      + "\n".join(rows) + "\n```\n"
+                      + (f"Suggested: `/apply {self.suggested}`. " if self.suggested else "")
+                      + "`/diff <agent>` to read one, `/apply <agent>` to apply it, `/reject` to drop them.")
+        self.out.show("manager", shown, "final")
+
+    async def quick(self, prompt: str):
+        """One model answers: the agent in the manager seat, without planning or delegating."""
+        name = self.manager_name
+        self.prompts += 1
+        self.request_id = self.room.post("you", "prompt", prompt)
+        ctx = self.project_context() + "\n\nRecent conversation:\n" + render(
+            self.room.since(0), config.TRANSCRIPT_CHARS)
+        self.out.status(f"{name} answering")
+        self.out.agent("manager", "working", "quick answer")
+        try:
+            out = await self.call("manager", "quick", AGENTS[name], prompt, ctx, progress=self._progress("manager"))
+        finally:
+            self.out.agent("manager", "idle")
+        self.room.post("manager", "final", out)
+        shown, _ = self.extract_outputs(name, out)
+        self.out.show("manager", shown, "quick")
+
+    async def direct(self, name: str, msg: str, att: Attached | None = None):
+        att = att or Attached(msg, msg)
+        local = AGENTS[name].tier == "local"
+        text = att.inline if local else att.prompt
+        hits = self.is_private(text) | (att.private if self.privacy.enabled else set())
+        if hits and not local:
+            self.privacy.blocked += 1
+            self.room.post("you", "prompt", f"@{name} {att.inline}", private=True)
+            self.out.show("system", f"blocked by privacy: that contains text from {', '.join(sorted(hits))} "
+                          f"(private), so it can't go to {name} (cloud). Ask @fm instead, or /privacy off.",
+                          "error")
+            return
+        write = self.write and AGENTS[name].can_write
+        if write and (err := self._write_blocked()):
+            self.out.show("system", err, "error")
+            return
+        self._set_attachment_dirs(att)
+        private = bool(hits)
+        self.request_id = self.room.post("you", "prompt", f"@{name} {text}", private=private)
+        ctx = self.project_context() + "\n\nRoom transcript so far:\n" + render(
+            self.room.since(0), config.TRANSCRIPT_CHARS, show_private=local)
         self.out.status(f"{name} working")
         self.out.agent(name, "working", msg)
         t0 = time.time()
         tid = self.room.add_task(self.request_id, 0, name, msg)
         try:
-            out = await self.call(name, "direct", AGENTS[name], msg, "Room transcript so far:\n" + ctx)
-            mid = self.room.post(name, "result", out, private=private)   # replies about private notes stay private
+            out, ch = await self.work(name, "direct", text, ctx, write)
+            body = out + self._change_note(ch)
+            mid = self.room.post(name, "result", body, private=private)   # replies about private notes stay private
             self.room.finish_task(tid, "done", mid)
-            shown, _ = self.extract_outputs(name, out)
-            self.out.show(name, shown, "direct")
+            shown, _ = self.extract_outputs(name, body)
+            if ch and ch.files:
+                shown += f"\n\n`/diff {name}` to read it, `/apply {name}` to apply it, `/reject` to drop it."
+            self.out.show(name, shown, "direct" + (f" · {ch.stat}" if ch else ""))
             self.out.agent(name, "done", f"direct · {time.time() - t0:.0f}s")
-        except AgentError as e:
+        except (AgentError, RuntimeError) as e:
             mid = self.room.post(name, "error", str(e))
             self.room.finish_task(tid, "error", mid)
             self.out.show(name, str(e), "error")
@@ -379,6 +648,161 @@ class Office:
         except asyncio.CancelledError:
             self.room.finish_task(tid, "stopped")
             raise
+
+    # ---- write mode: compare, apply, review ----
+    async def race(self, prompt: str):
+        """Best of N: every agent that can write solves the same task in its own worktree;
+        tests (or the manager, if there are no tests) pick the winner."""
+        if err := self._write_blocked():
+            return self.out.show("system", err, "error")
+        names = [n for n in self.roster if AGENTS[n].can_write and AGENTS[n].tier == "cloud"]
+        if len(names) < 2:
+            return self.out.show("system", "A race needs at least two agents that can write.", "error")
+        if self.is_private(prompt):
+            return self.out.show("system", "That contains private-note text; a race uses cloud agents.", "error")
+        self.prompts += 1
+        self.request_id = self.room.post("you", "prompt", f"/race {prompt}")
+        self.out.show("system", f"Race: {', '.join(names)} each solve it in their own copy"
+                      + (f"; `{self.test_cmd}` decides." if self.test_cmd else "; no test command, so the "
+                         "manager will judge."), "/race")
+        latest: dict[str, str] = {}
+        await asyncio.gather(*(self.run_worker(n, prompt, prompt, 1, latest, write=True) for n in names))
+        pend = self.bench.pending
+        def score(n):
+            ch = pend[n]
+            return (ch.tests == "passed", bool(ch.files), -(ch.plus + ch.minus))
+        ranked = sorted((n for n in pend if pend[n].files), key=score, reverse=True)
+        table = "\n".join(f"  {n:<8}{pend[n].stat}" for n in ranked) or "  (nobody changed anything)"
+        winner, why = None, ""
+        passing = [n for n in ranked if pend[n].tests == "passed"]
+        if self.test_cmd and passing:
+            winner = passing[0]
+            why = ("the only version that passes the tests" if len(passing) == 1
+                   else f"passes the tests with the smallest change ({len(passing)} passed)")
+        elif ranked:
+            plan = await self.ask_manager(
+                "This was a race: the workers each changed the project for the same request (their "
+                "diffs and test results are in the room). Pick the best change. Reply "
+                '{"done": true, "final": "<two or three sentences on why>", "apply": "<worker>"}', "review")
+            winner = plan.get("apply") if plan.get("apply") in pend else ranked[0]
+            why = plan.get("final") or "the manager's pick"
+        self.suggested = winner
+        text = f"**Race results**\n```\n{table}\n```\n"
+        text += (f"Winner: **{winner}**: {why}\n\n`/apply {winner}` to apply it · `/diff <agent>` to compare "
+                 "· `/reject` to drop them all." if winner else "No usable change.")
+        self.room.post("manager", "final", text)
+        self.out.show("manager", text, "final")
+
+    def apply(self, agent: str | None) -> str:
+        if not self.bench or not self.bench.pending:
+            raise RuntimeError("No changes waiting.")
+        agent = agent or self.suggested or (next(iter(self.bench.pending)) if len(self.bench.pending) == 1 else None)
+        if not agent:
+            raise RuntimeError("Which one? /apply " + " | ".join(self.bench.pending))
+        msg = self.bench.apply(agent)
+        self.last_applied = agent
+        rest = self.bench.discard()
+        if rest:
+            msg += f" Dropped the others ({', '.join(rest)})."
+        self.room.post("system", "note", msg)
+        self.out.refresh()
+        return msg
+
+    def reject(self, agent: str | None) -> str:
+        if not self.bench or not self.bench.pending:
+            raise RuntimeError("No changes waiting.")
+        if agent and agent not in self.bench.pending:
+            raise RuntimeError(f"No change from {agent}. Waiting: {', '.join(self.bench.pending)}")
+        gone = self.bench.discard(agent)
+        msg = f"Dropped {', '.join(gone)}'s change{'s' * (len(gone) > 1)}."
+        self.room.post("system", "note", msg)
+        self.out.refresh()
+        return msg
+
+    def review_target(self, ref: str | None = None) -> tuple[str, str]:
+        """-> (what, diff) for /review: uncommitted changes, a ref, or the last commit."""
+        root = self.project.root
+        if not self.project.is_git:
+            raise RuntimeError(f"/review needs a git repository; {root} isn't one.")
+        if ref:
+            r = project.git(root, "diff", ref)
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip()[:300])
+            return f"changes since {ref}", r.stdout
+        diff = project.git(root, "diff", "HEAD").stdout
+        new = project.git(root, "ls-files", "--others", "--exclude-standard").stdout.split()
+        for f in new[:20]:                       # new files aren't in `git diff`
+            p = root / f
+            if p.is_file() and p.stat().st_size < 200_000:
+                diff += project.git(root, "diff", "--no-index", "/dev/null", f).stdout
+        if diff.strip():
+            return "your uncommitted changes", diff
+        return "the last commit", project.git(root, "show", "HEAD", "--format=%H%n%s%n%n%b").stdout
+
+    async def review(self, agents: list[str], ref: str | None = None):
+        what, diff = self.review_target(ref)
+        if not diff.strip():
+            return self.out.show("system", "Nothing to review.", "/review")
+        if not agents:
+            pick = [n for n in ("claude", "gpt", "gemini") if n in self.roster and n != self.last_applied]
+            agents = pick[:1] or [self.manager_name]
+        ctx = self.project_context()
+        if len(diff) <= 60_000:
+            task = f"{REVIEW_PROMPT}\n\nThe change ({what}):\n```diff\n{diff}\n```"
+        else:
+            folder = self.session_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"review-{int(time.time())}.diff"
+            path.write_text(diff, encoding="utf-8")
+            self._set_attachment_dirs(Attached("", "", dirs=[folder]))
+            task = f"{REVIEW_PROMPT}\n\nThe change ({what}) is long; read the diff at `{path}`."
+        self.request_id = self.room.post("you", "prompt", f"/review {' '.join(agents)} ({what})")
+        self.out.status(f"{', '.join(agents)} reviewing {what}")
+
+        async def one(n):
+            self.out.agent(n, "working", "reviewing")
+            t0 = time.time()
+            try:
+                out = await self.call(n, "review", AGENTS[n], task, ctx, progress=self._progress(n))
+                self.room.post(n, "review", out)
+                self.out.show(n, out, f"review · {what} · {time.time() - t0:.0f}s")
+                self.out.agent(n, "done", f"review · {time.time() - t0:.0f}s")
+            except AgentError as e:
+                self.room.post(n, "error", str(e))
+                self.out.show(n, str(e), "error")
+                self.out.agent(n, "error", str(e))
+        await asyncio.gather(*(one(n) for n in agents))
+
+    # ---- sessions ----
+    def resume(self, sid: int) -> str | None:
+        row = self.room.session(sid)
+        if not row:
+            return f"No session #{sid}. /sessions lists them."
+        if sid == self.room.session_id:
+            return "That's this session."
+        if self.bench and self.bench.pending:
+            return "Pending changes first: /apply or /reject them."
+        self.room.switch(sid)
+        self.prompts = self.room.count_prompts()
+        prompts = self.room.prompts(1)
+        self.request_id = prompts[0]["id"] if prompts else None
+        ws = Path(row["workspace"] or "")
+        if row["workspace"] and ws.is_dir() and ws != self.project.root:
+            self._use_project(project.load(ws))
+        if row["manager"] in self.roster and AGENTS[row["manager"]].can_manage and row["manager"] != self.manager_name:
+            self.set_manager(row["manager"], save=False)
+        self.manager = make_manager(self.manager_name)
+        if row["manager"] == self.manager_name and self.manager.persistent and row["manager_session"]:
+            self.manager.session_id = row["manager_session"]   # the CLI remembers the conversation
+            self.seen = self.room.last_id()
+        else:
+            self.seen = 0                                      # resend the room instead
+        self.told_project = None
+        self.room.post("system", "note", f"Resumed session #{sid}.")
+        if hasattr(self.out, "replay"):
+            self.out.replay(self.room.since(0))
+        self.out.refresh()
+        return None
 
     async def minutes(self) -> Path | None:
         if not self.prompts:
@@ -399,6 +823,49 @@ class Office:
         finally:
             self.out.agent("manager", "idle")
         return save_minutes(text, self.prompts)
+
+    def shutdown(self, minutes_path=None):
+        """Leave the room tidy: drop unapplied worktrees, close the session."""
+        if self.bench and self.bench.pending:
+            self.bench.discard()
+        self.room.save_manager(self.manager_name, self.manager.session_id, str(self.project.root))
+        self.room.end(self.manager.session_id, str(minutes_path) if minutes_path else None)
+
+
+# ---------- headless: office -p ----------
+
+async def run_once(prompt: str, agent: str | None = None, mode: str | None = None,
+                   cwd: str | None = None, write: bool = False, echo: bool = True) -> dict:
+    """One request without the dashboard. Returns {answer, agent, files, changes, session, ok}."""
+    import attach
+    sink = QuietSink(echo_status=echo)
+    o = Office(sink)
+    if cwd and (err := o.set_project(cwd)):
+        return {"ok": False, "error": err}
+    if mode:
+        o.mode = mode
+    if write and (err := o.set_write(True)):
+        return {"ok": False, "error": err}
+    att = attach.expand(prompt, attach.find(prompt, o.project.root), o.session_dir() / "attachments", o.privacy)
+    t0 = time.time()
+    try:
+        if agent:
+            if agent not in o.roster:
+                return {"ok": False, "error": f"{agent} isn't available"}
+            await o.direct(agent, prompt, att)
+        else:
+            await o.handle(prompt, att)
+    except AgentError as e:
+        sink.msgs.append(("system", "error", str(e)))
+    answers = [m for m in sink.msgs if m[1] in ("final", "quick") or m[1].startswith("direct")]
+    errors = [m[2] for m in sink.msgs if m[1] == "error"]
+    changes = {n: {"stat": ch.stat, "files": ch.files, "tests": ch.tests, "worktree": str(ch.path),
+                   "diff": str(ch.diff_file) if ch.diff_file else None}
+               for n, ch in (o.bench.pending.items() if o.bench else [])}
+    o.room.end(o.manager.session_id, None)     # keep worktrees: the caller decides what to apply
+    return {"ok": bool(answers) and not errors, "answer": answers[-1][2] if answers else "",
+            "agent": answers[-1][0] if answers else None, "errors": errors, "files": sink.files,
+            "changes": changes, "session": o.room.session_id, "seconds": round(time.time() - t0, 1)}
 
 
 def main():
@@ -425,9 +892,38 @@ def main():
             print(f"\n{GREY}stopped. /end to save minutes and quit.{RESET}")
 
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:      # one-shot: python3 office.py "prompt"
-        o = Office()
-        asyncio.run(o.handle(" ".join(sys.argv[1:])))
+def cli(argv: list[str]):
+    if argv[:1] == ["mcp"]:
+        import mcp_server
+        return asyncio.run(mcp_server.serve())
+    if argv[:1] == ["doctor"]:
+        from commands import doctor_report
+        text, ok = asyncio.run(doctor_report(Office(QuietSink())))
+        print(text)
+        return 0 if ok else 1
+    ap = argparse.ArgumentParser(prog="office", description="AI Office, one request at a time.")
+    ap.add_argument("-p", "--print", dest="prompt", help='the request ("-" reads stdin)')
+    ap.add_argument("--json", action="store_true", help="print a JSON object instead of the answer")
+    ap.add_argument("--agent", help="ask one agent directly (claude, gemini, gpt, fm)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--quick", action="store_const", const="quick", dest="mode", help="one model, no team")
+    g.add_argument("--team", action="store_const", const="team", dest="mode", help="always plan and delegate")
+    ap.add_argument("--write", action="store_true", help="write mode: agents edit a git worktree")
+    ap.add_argument("--cwd", help="project folder (default: the saved one)")
+    ap.add_argument("--plain", action="store_true", help="the plain interactive REPL")
+    a = ap.parse_args(argv)
+    if a.plain or not a.prompt:
+        return main()
+    prompt = sys.stdin.read() if a.prompt == "-" else a.prompt
+    res = asyncio.run(run_once(prompt, a.agent, a.mode, a.cwd, a.write, echo=not a.json))
+    if a.json:
+        print(json.dumps(res, indent=2))
     else:
-        main()
+        print(res.get("answer") or "\n".join(res.get("errors") or [res.get("error", "no answer")]))
+        for n, ch in (res.get("changes") or {}).items():
+            print(f"\n{n}: {ch['stat']}  worktree {ch['worktree']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]) or 0)

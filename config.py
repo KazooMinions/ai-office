@@ -33,6 +33,19 @@ PRIVATE_SCAN_DIRS: list = []              # folders to scan for `private: true` 
 CONTEXT_WINDOWS = {"claude": 200_000, "gemini": 1_000_000, "gpt": 400_000, "fm": 4_096}
 
 MAX_ROUNDS = 3             # hard cap on worker rounds per prompt
+MODE = "auto"              # auto: short questions go straight to one model, real work to the team
+                           # quick: always one model · team: always plan and delegate
+QUICK_MAX_CHARS = 280      # in auto mode, longer prompts always go to the team
+FIX_ATTEMPTS = 2           # write mode: times a worker is sent back to fix failing tests
+TEST_TIMEOUT_S = 300
+TEST_SANDBOX = True        # run test commands under macOS sandbox-exec: no network,
+                           # writes only inside the worktree and temp/cache folders
+NOTIFY_AFTER_S = 20        # dashboard: macOS notification when a run takes at least this long
+CLIPBOARD_CMD = ["pbcopy"]
+INLINE_ATTACH_CHARS = 6000 # attached files up to this size go into the prompt; bigger ones are
+                           # saved as text and agents read them with their file tools
+WORKTREES_DIR = ROOT / "worktrees"        # write mode: one git worktree per agent (not committed)
+LINK_INTO_WORKTREES = [".venv", "venv", "node_modules"]   # symlinked so tests can run
 WORKER_TIMEOUT_S = 600      # one CLI call
 MANAGER_TIMEOUT_S = 300
 TRANSCRIPT_CHARS = 12_000   # how much room history a direct @mention sees
@@ -58,6 +71,17 @@ House rules for everyone in this office:
 - If you write code, give each file in ONE fenced block with its filename on the line just before
   it (e.g. `snake.py`). The office saves long blocks as files automatically.
 - Be concise. Lead with the answer, then the reasoning."""
+
+# Replaces the read-only rule and the code-block rule when an agent works in write mode.
+WRITE_RULES = """\
+House rules for everyone in this office:
+- Agents critique essays; they never rewrite essay prose.
+- WRITE MODE: your current folder is your own git worktree, a private copy of the project.
+  Edit files there directly with your tools. Don't paste whole files into your reply.
+- Stay inside this folder. Don't commit, push, install packages or touch anything outside it.
+- If a test command is given, run it before you finish and make it pass. Never weaken or
+  delete tests to make them pass.
+- Finish with a short summary: what you changed, why, and anything left undone."""
 
 
 try:                                    # personal overrides, never committed

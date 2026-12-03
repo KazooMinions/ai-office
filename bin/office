@@ -1,7 +1,13 @@
 #!/bin/zsh
-# AI Office dashboard. `office --plain` runs the plain terminal version instead.
+# AI Office.
+#   office                 the dashboard
+#   office --plain         plain terminal version
+#   office -p "prompt"     one request, answer on stdout (--json, --agent, --quick, --write, --cwd)
+#   office doctor          check setup
+#   office mcp             MCP server for other tools
 OFFICE_DIR="$HOME/Documents/ai-office"
-if [[ "$1" == "--plain" ]]; then
-  exec "$OFFICE_DIR/.venv/bin/python" "$OFFICE_DIR/office.py"
+PY="$OFFICE_DIR/.venv/bin/python"
+if [[ $# -eq 0 ]]; then
+  exec "$PY" "$OFFICE_DIR/tui.py"
 fi
-exec "$OFFICE_DIR/.venv/bin/python" "$OFFICE_DIR/tui.py"
+exec "$PY" "$OFFICE_DIR/office.py" "$@"
