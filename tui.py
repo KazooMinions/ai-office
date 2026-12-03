@@ -213,8 +213,15 @@ class PromptInput(Input):
         """Cmd+V in the terminal. Several lines are kept (shown as ⏎); an empty paste usually means
         the clipboard holds a picture, which the terminal can't type, so attach it instead."""
         event.stop()
+        event.prevent_default()                  # Input's own handler would paste only line 1
         if not event.text.strip():
             return self.app.paste_clipboard(text=False)
+        # iTerm's "Save to Temp File and Paste Path" (and Finder files) paste a path: show it as a token
+        paths = attach.find(event.text, Path.home()) if "\n" not in event.text.strip() else []
+        if paths and len(event.text.strip()) <= sum(len(str(p)) + 8 for p in paths):
+            for p in paths:
+                self.app.add_attachment(p)
+            return
         self.replace(event.text.strip("\n").replace("\r\n", "\n").replace("\n", " ⏎ "), *self.selection)
 
 
@@ -646,12 +653,7 @@ class OfficeApp(App):
         except (OSError, subprocess.SubprocessError):
             path = None
         if path:
-            kind = "image" if path.suffix.lower() in attach.IMAGES else "file"
-            token = f"[{kind} {len(self.pasted) + 1}]"
-            self.pasted[token] = path
-            pad = "" if not prompt.value or prompt.value[:prompt.cursor_position].endswith(" ") else " "
-            prompt.replace(f"{pad}{token} ", *prompt.selection)
-            self.notify(f"{token} {path.name} attached. It's sent with your message.", timeout=4)
+            self.add_attachment(path)
         elif text:
             try:
                 clip = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=5).stdout
@@ -662,6 +664,16 @@ class OfficeApp(App):
                                *prompt.selection)
         else:
             self.notify("Nothing to paste: no picture or file on the clipboard.", timeout=3)
+
+    def add_attachment(self, path: Path):
+        """Put [image N] / [file N] at the cursor; it becomes the attachment when sent."""
+        prompt = self.query_one("#prompt", Input)
+        kind = "image" if path.suffix.lower() in attach.IMAGES else "file"
+        token = f"[{kind} {len(self.pasted) + 1}]"
+        self.pasted[token] = path
+        pad = "" if not prompt.value or prompt.value[:prompt.cursor_position].endswith(" ") else " "
+        prompt.replace(f"{pad}{token} ", *prompt.selection)
+        self.notify(f"{token} {path.name} attached. It's sent with your message.", timeout=4)
 
     def expand_pasted(self, line: str) -> str:
         """[image 1] → @"/path/to/pasted-1.png", which the attachment code picks up."""

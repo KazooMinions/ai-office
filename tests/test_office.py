@@ -510,6 +510,13 @@ async def test_tui():
             await pilot.pause(1.0)
         finally:
             attach.clipboard_file = real_clip
+        # Cmd+V in iTerm ("Save to Temp File and Paste Path") pastes the picture's path
+        from textual import events
+        prompt.value = ""
+        prompt.post_message(events.Paste(str(pic)))
+        await pilot.pause(0.2)
+        assert prompt.value == "[image 2] ", prompt.value
+        prompt.value = ""
         con = Console(record=True, width=200, file=open("/dev/null", "w"))
         for w in list(app.query_one("#feed").children)[-6:]:
             con.print(getattr(w, "content", ""))
