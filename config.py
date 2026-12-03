@@ -65,9 +65,10 @@ STRENGTHS = {
               "a second opinion that differs from Claude's.",
     "ollama": "a local open model (Ollama, e.g. Gemma) running on this Mac: private, free, no usage "
               "limits; may see private notes; ~32k context. Fine for summaries, drafts and simple code, "
-              "weaker than the cloud models at hard reasoning. No file tools: give it the text.",
+              "weaker than the cloud models at hard reasoning. No file tools: give it the text. "
+              "Sees attached pictures when its model has vision (gemma4 does).",
     "fm":     "Apple's on-device model: runs locally, so it is the ONLY agent allowed to handle "
-              "private notes. Small and fast; tiny context (~4k tokens), weak at reasoning and code.",
+              "private notes. Small and fast; tiny context (~4k tokens), weak at reasoning and code. Can't see pictures.",
 }
 
 # Rules every agent gets, the manager included.

@@ -126,7 +126,9 @@ def expand(prompt: str, paths: list[Path], folder: Path, privacy=None) -> Attach
             full.append(f"### {p.name}\n{text[:FULL_CHARS]}{cut}")
         elif kind == "image":
             a.saved = _image_copy(p, folder)
-            ref.append(f"### {p.name} (image)\nSaved at `{a.saved}`. Open it with your file tools to see it.")
+            ref.append(f"### {p.name} (image)\nSaved at `{a.saved}`. Open it with your file tools (Read) to "
+                       f"see it. The picture is also given directly to every worker: claude, gpt, gemini "
+                       f"and ollama (vision models such as gemma4) can see it; fm can't.")
             inline.append(f"### {p.name}\n(an image; fm can't see images)")
             full.append(f"### {p.name}\n(an image at {a.saved})")
         else:
