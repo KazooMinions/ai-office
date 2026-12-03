@@ -33,8 +33,9 @@ from adapters import AGENTS, LIMITS
 from commands import REGISTRY, dispatch, is_long
 from office import Office, load_minutes
 
-BANNER = (" ▄▀█ █   █▀█ █▀▀ █▀▀ █ █▀▀ █▀▀\n"
-          " █▀█ █   █▄█ █▀  █▀  █ █▄▄ ██▄")
+BANNER = (" ▄▀▄ ▀█▀   █▀█ █▀▀ █▀▀ ▀█▀ █▀▀ █▀▀\n"      # 5-pixel-tall letters, so E, F and C
+          " █▀█  █    █ █ █▀  █▀   █  █   █▀\n"       # each keep their own shape
+          " ▀ ▀ ▀▀▀   ▀▀▀ ▀   ▀   ▀▀▀ ▀▀▀ ▀▀▀")
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HUE = {"manager": "#d97757", "claude": "#e8a47c", "gemini": "#5fafff", "gpt": "#87d787",
        "fm": "#2ec4b6", "ollama": "#c3a6ff", "you": "#ffffff", "system": "#8a8a8a"}
@@ -265,8 +266,8 @@ class OfficeApp(App):
     ALLOW_SELECT = False      # mouse selection only in the prompt box (its own); Option-drag still works
     CSS = """
     Screen { background: #121212; }
-    #top { height: 4; padding: 0 1; background: #1a1a1a; border-bottom: solid #2a2a2a; }
-    #banner { width: 34; color: #d97757; text-style: bold; padding-top: 1; }
+    #top { height: 5; padding: 0 1; background: #1a1a1a; border-bottom: solid #2a2a2a; }
+    #banner { width: 37; color: #d97757; text-style: bold; padding-top: 1; }
     #statuscol { width: 1fr; padding: 1 2 0 2; }
     #busy, #info { height: 1; color: #8a8a8a; }
     #top #ctx { width: 34; padding: 1 1 0 2; border-left: solid #2a2a2a; }
@@ -509,7 +510,8 @@ class OfficeApp(App):
         self.query_one("#ctx", Static).update(Text.assemble(
             ("CONTEXT ", "bold #6c6c6c"), (f"{frac:>3.0%} ", "#b0b0b0"),
             (bar(frac, 14), "#7c6cf0" if frac < 0.8 else "#ff8787"), "\n",
-            (f"{used / 1000:.1f}k/{window // 1000}k · {calls} calls · {tokens / 1000:.1f}k tok", "#6c6c6c")))
+            (f"{used / 1000:.1f}k/" + (f"{window / 1e6:g}M" if window >= 1_000_000 else f"{window // 1000}k")
+             + f" · {calls} calls · {tokens / 1000:.1f}k tok", "#6c6c6c")))
         self.update_limits()
         errs = {r["agent"] for r in o.room.db.execute(
             "SELECT agent FROM calls WHERE session_id=? AND id IN (SELECT MAX(id) FROM calls "
