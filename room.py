@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS messages (
     speaker TEXT NOT NULL,      -- you | manager | claude | gemini | gpt | system
     kind TEXT NOT NULL,         -- prompt | plan | task | result | error | final | note
     round INTEGER,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    private INTEGER NOT NULL DEFAULT 0   -- 1: contains private-note text; withheld from cloud agents
 );
 CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
 CREATE TABLE IF NOT EXISTS calls (          -- one row per CLI call, for /usage
@@ -47,6 +48,15 @@ CREATE TABLE IF NOT EXISTS tasks (          -- what the manager delegated, for /
     finished REAL,
     result_id INTEGER           -- messages.id of the result or error
 );
+CREATE TABLE IF NOT EXISTS outputs (        -- files saved from agents' code blocks
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    agent TEXT NOT NULL,
+    path TEXT NOT NULL,
+    lines INTEGER NOT NULL,
+    sha TEXT NOT NULL
+);
 """
 
 
@@ -55,15 +65,20 @@ class Room:
         self.db = sqlite3.connect(path or config.DB_PATH)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
+        if "private" not in cols:            # databases made before privacy tiers
+            self.db.execute("ALTER TABLE messages ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
         self.session_id = self.db.execute(
             "INSERT INTO sessions(started) VALUES (?)", (time.time(),)
         ).lastrowid
         self.db.commit()
 
-    def post(self, speaker: str, kind: str, content: str, round: int | None = None) -> int:
+    def post(self, speaker: str, kind: str, content: str, round: int | None = None,
+             private: bool = False) -> int:
         mid = self.db.execute(
-            "INSERT INTO messages(session_id, ts, speaker, kind, round, content) VALUES (?,?,?,?,?,?)",
-            (self.session_id, time.time(), speaker, kind, round, content),
+            "INSERT INTO messages(session_id, ts, speaker, kind, round, content, private) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (self.session_id, time.time(), speaker, kind, round, content, int(private)),
         ).lastrowid
         self.db.commit()
         return mid
@@ -139,6 +154,20 @@ class Room:
             "SELECT * FROM messages WHERE session_id=? AND speaker=? AND kind=? ORDER BY id DESC LIMIT 1",
             (self.session_id, speaker, kind)).fetchone()
 
+    # ---- outputs ----
+    def add_output(self, agent, path, lines, sha):
+        self.db.execute("INSERT INTO outputs(session_id, ts, agent, path, lines, sha) VALUES (?,?,?,?,?,?)",
+                        (self.session_id, time.time(), agent, str(path), lines, sha))
+        self.db.commit()
+
+    def output_by_sha(self, sha):
+        return self.db.execute("SELECT * FROM outputs WHERE session_id=? AND sha=?",
+                               (self.session_id, sha)).fetchone()
+
+    def outputs(self, limit=50):
+        return self.db.execute("SELECT * FROM outputs WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                               (self.session_id, limit)).fetchall()
+
     def end(self, manager_session: str | None, minutes_path: str | None):
         self.db.execute(
             "UPDATE sessions SET ended=?, manager_session=?, minutes_path=? WHERE id=?",
@@ -147,12 +176,15 @@ class Room:
         self.db.commit()
 
 
-def render(rows, limit_chars: int | None = None) -> str:
-    """Transcript text for prompts. With limit_chars, keeps the newest messages."""
+def render(rows, limit_chars: int | None = None, show_private: bool = False) -> str:
+    """Transcript text for prompts. With limit_chars, keeps the newest messages.
+    Private messages are withheld unless show_private (only for local agents)."""
     lines = []
     for r in rows:
         tag = r["speaker"] + (f" ({r['kind']}, round {r['round']})" if r["round"] else f" ({r['kind']})")
-        lines.append(f"[{tag}]\n{r['content']}")
+        body = r["content"] if show_private or not r["private"] else \
+            "[private: withheld from cloud agents; handled on-device]"
+        lines.append(f"[{tag}]\n{body}")
     text = "\n\n".join(lines)
     if limit_chars and len(text) > limit_chars:
         text = "…(earlier messages cut)…\n" + text[-limit_chars:]

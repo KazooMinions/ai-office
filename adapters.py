@@ -1,13 +1,18 @@
 """One async wrapper per official CLI, all with the same interface: ask(prompt, context) -> Result.
 
-Only the official CLIs are driven, in headless mode. No tokens are read out of them.
+Only official CLIs (and Apple's own FoundationModels framework) are used. No tokens are read
+out of them. Each agent has:
+  tier       "cloud" (text leaves the Mac) or "local" (on-device); see privacy.py
+  model      which model to ask for (None = the CLI's default)
+  for_manager()  a copy set up to sit in the manager seat
 """
 import asyncio
+import copy
 import json
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import config
 
@@ -53,16 +58,18 @@ async def _run(cmd: list[str], stdin: str | None, timeout: int, cwd, check: bool
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise AgentError(f"{cmd[0]} timed out after {timeout}s")
+        raise AgentError(f"{os.path.basename(cmd[0])} timed out after {timeout}s")
     except asyncio.CancelledError:   # user pressed Esc: don't leave the CLI running
         proc.kill()
         raise
     if check and proc.returncode != 0:
-        raise AgentError(f"{cmd[0]}: " + _short_error((err or out).decode(errors="replace")))
+        raise AgentError(f"{os.path.basename(cmd[0])}: " + _short_error((err or out).decode(errors="replace")))
     return out.decode(errors="replace")
 
 
-def _compose(prompt: str, context: str) -> str:
+def _compose(prompt: str, context: str, limit: int | None = None) -> str:
+    if limit and len(context) > limit:
+        context = "…(cut)…\n" + context[-limit:]
     parts = [config.HOUSE_RULES]
     if context:
         parts.append("## Context\n" + context)
@@ -75,6 +82,11 @@ class Agent:
     name: str          # roster name the manager uses
     binary: str
     color: str         # ANSI colour for the plain feed
+    tier: str = "cloud"
+    model: str | None = None
+    can_manage: bool = True
+    persistent: bool = False       # set by for_manager() when the CLI can resume a session
+    session_id: str | None = None
 
     @property
     def available(self) -> bool:
@@ -87,29 +99,51 @@ class Agent:
         except (AgentError, OSError):
             return "?"
 
-    async def ask(self, prompt: str, context: str = "", timeout: int = config.WORKER_TIMEOUT_S) -> Result:
+    async def list_models(self) -> list[str]:
+        return []
+
+    def for_manager(self) -> "Agent":
+        m = copy.copy(self)
+        m.session_id = None
+        return m
+
+    async def ask(self, prompt: str, context: str = "", timeout: int = config.WORKER_TIMEOUT_S,
+                  raw: bool = False) -> Result:
         raise NotImplementedError
 
 
 @dataclass
 class ClaudeAgent(Agent):
-    """claude -p ... --output-format json. Keeps its session id so later calls --resume it.
+    """claude -p ... --output-format json. As manager it keeps a session and --resumes it.
 
     --strict-mcp-config and our own --system-prompt keep each call lean: without them every
     call loads Claude Code's full system prompt and all MCP servers (~85k tokens for "pong").
     """
     tools: str | None = "Read,Glob,Grep,WebSearch,WebFetch"   # None = all, "" = no tools
-    session_id: str | None = None
-    persist: bool = False          # True: reuse one session across calls (the manager)
     system: str = "You are a member of AI Office, a team of AI agents working for one user."
+    deny: list = field(default_factory=list)                  # permission rules, e.g. Read(//path)
+
+    async def list_models(self):
+        return ["opus", "sonnet", "haiku", "fable"]
+
+    def for_manager(self):
+        m = super().for_manager()
+        m.tools, m.persistent, m.name = "", True, "manager"
+        m.system = ("You are the senior manager of AI Office, a team of AI agents working for one "
+                    "user. You plan, delegate and review.")
+        return m
 
     async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False):
         cmd = [self.binary, "-p", "--output-format", "json", "--permission-mode", "default",
                "--strict-mcp-config", "--disable-slash-commands",
                "--system-prompt", self.system + "\n\n" + config.HOUSE_RULES]
+        if self.model:
+            cmd += ["--model", self.model]
         if self.tools is not None:
             cmd += ["--tools", self.tools]
-        if self.persist and self.session_id:
+        if self.deny and self.tools:
+            cmd += ["--disallowedTools", *self.deny]
+        if self.persistent and self.session_id:
             cmd += ["--resume", self.session_id]
         text = prompt if raw else _compose(prompt, context)
         # check=False: on failure claude still prints JSON whose "result" says why (e.g. usage limit)
@@ -119,8 +153,8 @@ class ClaudeAgent(Agent):
         except json.JSONDecodeError:
             raise AgentError("claude: " + _short_error(out))
         if data.get("is_error"):
-            raise AgentError(f"claude ({self.name}): {data.get('result') or data.get('api_error') or 'error'}")
-        if self.persist:
+            raise AgentError(f"claude: {data.get('result') or data.get('api_error') or 'error'}")
+        if self.persistent:
             self.session_id = data.get("session_id", self.session_id)
         u = data.get("usage") or {}
         tin = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
@@ -133,13 +167,30 @@ class ClaudeAgent(Agent):
 class GeminiAgent(Agent):
     """Antigravity CLI (`agy`), which replaced Gemini CLI for personal Google accounts.
 
-    agy -p "<prompt>" --output-format json  →  {"status": "SUCCESS", "response": ..., "usage": ...}
-    Default mode: tool calls that need approval are refused in headless runs.
+    agy -p "<prompt>" --output-format json  →  {"status", "response", "usage", "conversation_id"}
+    As manager it continues its conversation with --conversation <id>.
     """
-    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S):
-        cmd = [self.binary, "-p", _compose(prompt, context), "--output-format", "json", "--sandbox"]
+    async def list_models(self):
+        try:
+            out = await _run([self.binary, "models"], None, 30, config.ROOT)
+        except (AgentError, OSError):
+            return []
+        return [l.split()[0] for l in out.splitlines() if l.strip() and "\t" in l]
+
+    def for_manager(self):
+        m = super().for_manager()
+        m.persistent, m.name = True, "manager"
+        return m
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False):
+        text = prompt if raw else _compose(prompt, context)
+        cmd = [self.binary, "-p", text, "--output-format", "json", "--sandbox"]
+        if self.model:
+            cmd += ["--model", self.model]
         if config.GEMINI_MODE:
             cmd += ["--mode", config.GEMINI_MODE]
+        if self.persistent and self.session_id:
+            cmd += ["--conversation", self.session_id]
         out = await _run(cmd, None, timeout, config.WORKSPACE, check=False)
         try:
             data = json.loads(out)
@@ -147,6 +198,8 @@ class GeminiAgent(Agent):
             raise AgentError("agy: " + _short_error(out))
         if data.get("status") != "SUCCESS":
             raise AgentError(f"agy ({data.get('status')}): {data.get('error') or 'no response'}")
+        if self.persistent:
+            self.session_id = data.get("conversation_id") or self.session_id
         u = data.get("usage") or {}
         return Result.of(data.get("response") or "", u.get("input_tokens"),
                          (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0) or None)
@@ -154,14 +207,31 @@ class GeminiAgent(Agent):
 
 @dataclass
 class CodexAgent(Agent):
-    """codex exec, read-only sandbox. Final message comes from -o; token counts from --json events."""
-    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S):
+    """codex exec, read-only sandbox. Final message comes from -o; token counts from --json events.
+    As manager it is stateless: the office resends the transcript each turn."""
+    async def list_models(self):
+        try:
+            with open(os.path.expanduser("~/.codex/models_cache.json")) as f:
+                data = json.load(f)
+            return [m["slug"] for m in data.get("models", []) if m.get("visibility") == "list"]
+        except (OSError, ValueError, KeyError):
+            return []
+
+    def for_manager(self):
+        m = super().for_manager()
+        m.name = "manager"
+        return m
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False):
         fd, path = tempfile.mkstemp(prefix="codex-", suffix=".txt")
         os.close(fd)
         try:
             cmd = [self.binary, "exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check",
-                   "--ephemeral", "-o", path, "-"]
-            out = await _run(cmd, _compose(prompt, context), timeout, config.WORKSPACE)
+                   "--ephemeral", "-o", path]
+            if self.model:
+                cmd += ["-m", self.model]
+            out = await _run(cmd + ["-"], prompt if raw else _compose(prompt, context), timeout,
+                             config.WORKSPACE)
             with open(path, encoding="utf-8", errors="replace") as f:
                 last = f.read().strip()
         finally:
@@ -181,18 +251,49 @@ class CodexAgent(Agent):
         return Result.of(last, tin, tout)
 
 
-ORANGE, BLUE, GREEN = "\033[38;5;173m", "\033[38;5;75m", "\033[38;5;114m"
+@dataclass
+class AppleFMAgent(Agent):
+    """Apple's on-device Foundation Model via bin/fm-ask (tools/fm_ask.swift). Nothing leaves
+    the Mac, so this is the one seat allowed to see private notes. Its context is small
+    (about 4k tokens), so it can't manage and its context is trimmed."""
+    tier: str = "local"
+    can_manage: bool = False
 
-# Workers. The manager is a separate, persistent Claude session (see make_manager).
+    @property
+    def available(self) -> bool:
+        return os.access(self.binary, os.X_OK)
+
+    async def version(self):
+        return "on-device (FoundationModels)"
+
+    async def list_models(self):
+        return ["on-device"]
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False):
+        text = prompt if raw else _compose(prompt, context, limit=6000)
+        out = await _run([self.binary, "--instructions", config.HOUSE_RULES], text, timeout,
+                         config.ROOT, check=False)
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError):
+            raise AgentError("fm: " + _short_error(out))
+        if data.get("status") != "SUCCESS":
+            raise AgentError(f"fm: {data.get('error') or 'no response'}")
+        return Result.of(data.get("response") or "")
+
+
+ORANGE, BLUE, GREEN, GREY = "\033[38;5;173m", "\033[38;5;75m", "\033[38;5;114m", "\033[38;5;250m"
+
 AGENTS: dict[str, Agent] = {
     "claude": ClaudeAgent("claude", "claude", ORANGE),
     "gemini": GeminiAgent("gemini", "agy", BLUE),
     "gpt": CodexAgent("gpt", "codex", GREEN),
+    "fm": AppleFMAgent("fm", str(config.ROOT / "bin" / "fm-ask"), GREY),
 }
 
 
-def make_manager() -> ClaudeAgent:
-    # No tools: the manager plans and reviews, it never does the work itself.
-    return ClaudeAgent("manager", "claude", ORANGE, tools="", persist=True,
-                       system="You are the senior manager of AI Office, a team of AI agents "
-                              "working for one user. You plan, delegate and review.")
+def make_manager(name: str = "claude") -> Agent:
+    base = AGENTS.get(name)
+    if base is None or not base.can_manage:
+        base = AGENTS["claude"]
+    return base.for_manager()

@@ -16,6 +16,16 @@ import config  # noqa: E402
 TMP = Path(tempfile.mkdtemp(prefix="ai-office-test-"))
 config.DB_PATH = TMP / "test.db"
 config.VAULT_DIR = TMP / "vault" / "AI Office"
+config.STATE_PATH = TMP / "state.json"
+config.OUTPUTS_DIR = TMP / "outputs"
+PRIVATE = TMP / "vault" / "Secret Note.md"
+PRIVATE.parent.mkdir(parents=True)
+PRIVATE.write_text("---\ntype: note\n---\nThe test rocket launch code is alpha bravo charlie delta echo foxtrot.\n")
+TAGGED = TMP / "vault" / "Tagged.md"
+TAGGED.write_text("---\ntags: [money, private]\n---\nThis tagged note holds a very private sentence about savings.\n")
+config.PRIVATE_PATHS = [str(PRIVATE)]
+config.PRIVATE_SCAN_DIRS = [str(TMP / "vault")]
+SNAKE = "`snake.py`\n```python\n" + "\n".join(f"line_{i} = {i}" for i in range(30)) + "\n```"
 
 import adapters  # noqa: E402
 from adapters import Result  # noqa: E402
@@ -35,17 +45,20 @@ async def fake_manager(self, text, context="", timeout=0, raw=False):
     if STEP["n"] % 2 == 1:
         return Result.of(json.dumps({"done": False, "note": "Split it.", "tasks": {
             "gemini": "Summarize the reading.", "gpt": "Check the arithmetic."}}), 900, 60, 0.02)
-    return Result.of(json.dumps({"done": True, "final": "**Answer:** 42"}), 1200, 30, 0.02)
+    return Result.of(json.dumps({"done": True, "final": "**Answer:** 42\n\n" + SNAKE}), 1200, 30, 0.02)
 
 
-async def fake_worker(self, prompt, context="", timeout=0):
+async def fake_worker(self, prompt, context="", timeout=0, raw=False):
+    if raw:                                    # sitting in the manager seat
+        return await fake_manager(self, prompt, raw=True)
     await asyncio.sleep(0.05 if self.name != "gpt" else 0.3)
-    return Result.of(f"{self.name} result", 2000, 100)
+    return Result.of(f"{self.name} result\n\n" + (SNAKE if self.name == "gpt" else ""), 2000, 100)
 
 
 adapters.ClaudeAgent.ask = fake_manager
 adapters.GeminiAgent.ask = fake_worker
 adapters.CodexAgent.ask = fake_worker
+adapters.AppleFMAgent.ask = fake_worker
 for a in adapters.AGENTS.values():
     type(a).available = property(lambda s: True)
 
@@ -60,6 +73,8 @@ class Capture:
     def status(self, text): pass
     def agent(self, name, state, detail=""): pass
     def clear(self): self.msgs.append(("system", "cleared", ""))
+    def output(self, path, agent, lines): self.msgs.append((agent, "output", str(path)))
+    def refresh(self): pass
 
     def last(self):
         return self.msgs[-1] if self.msgs else ("", "", "")
@@ -128,6 +143,38 @@ async def test_flow():
     await run("/clear")
     assert cap.last()[1] == "cleared"
 
+    # only the manager writes to you; code becomes ONE file even though the manager repeated it
+    files = [t for _, k, t in cap.msgs if k == "output"]
+    assert len(files) == 1 and files[0].endswith("snake.py"), files
+    final = [t for _, k, t in cap.msgs if k == "final"][-1]
+    assert "snake.py" in final and "line_5" not in final, final
+    await run("/outputs")
+    assert "snake.py" in cap.last()[2]
+
+    # privacy: both private notes found; cloud calls with their text are blocked, fm is allowed
+    assert {f.name for f in o.privacy.files()} == {"Secret Note.md", "Tagged.md"}
+    await run("@gemini summarize: The test rocket launch code is alpha bravo charlie delta echo foxtrot.")
+    assert "blocked by privacy" in cap.last()[2], cap.last()
+    await run("@fm summarize: The test rocket launch code is alpha bravo charlie delta echo foxtrot.")
+    assert cap.last()[0] == "fm" and "fm result" in cap.last()[2], cap.last()
+    await run("/privacy")
+    assert "Secret Note.md" in cap.last()[2] and "blocked so far: 1" in cap.last()[2]
+    assert any("Secret Note.md" in r for r in adapters.AGENTS["claude"].deny)
+
+    # manager seat and models
+    await run("/manager fm")
+    assert "can't manage" in cap.last()[2]
+    await run("/manager gpt")
+    assert o.manager_name == "gpt" and not o.manager.persistent
+    await run("Second request")
+    assert [t for _, k, t in cap.msgs if k == "final"]
+    await run("/manager claude")
+    await run("/model claude sonnet")
+    assert adapters.AGENTS["claude"].model == "sonnet"
+    assert json.loads(config.STATE_PATH.read_text())["models"]["claude"] == "sonnet"
+    await run("/model claude default")
+    assert adapters.AGENTS["claude"].model is None
+
     assert await run("/end") == "quit"
     assert list(config.VAULT_DIR.glob("*AI Office minutes.md"))
     assert await dispatch(Office(Capture()), "quit") == "quit"
@@ -136,7 +183,7 @@ async def test_flow():
 async def test_tui():
     import tui
     app = tui.OfficeApp()
-    async with app.run_test(size=(140, 44)) as pilot:
+    async with app.run_test(size=(190, 46)) as pilot:
         await pilot.pause(0.2)
         await pilot.press(*"/help", "enter")
         await pilot.pause(0.3)
@@ -146,6 +193,16 @@ async def test_tui():
         await pilot.pause(0.3)
         feed = app.query_one("#feed")
         assert len(feed.children) >= 6, len(feed.children)
+        from textual.widgets import Collapsible
+        assert any(isinstance(w, Collapsible) for w in feed.children), "worker results should fold"
+        assert len(app.query_one("#outs").children) >= 1, "outputs list should show snake.py"
+        # drag GEMINI's name onto the manager seat
+        await pilot.mouse_down("#card-gemini .grip")
+        await pilot.hover("#seat")
+        await pilot.mouse_up("#seat")
+        await pilot.pause(0.2)
+        assert app.office.manager_name == "gemini", app.office.manager_name
+        await pilot.pause(0.5)
         if len(sys.argv) > 1:
             app.save_screenshot(sys.argv[1])
         await pilot.press("ctrl+q")

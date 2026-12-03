@@ -2,6 +2,8 @@
 office.db
 office.db-*
 config_local.py
+state.json
+outputs/
 *.sqlite
 
 # python
@@ -15,3 +17,4 @@ __pycache__/
 *.png
 .env
 .env.*
+bin/fm-ask

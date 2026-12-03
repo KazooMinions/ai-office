@@ -9,6 +9,7 @@ A line is one of:
 Commands that call no model run even while a request is in progress (/usage, /tasks…).
 """
 import asyncio
+import copy
 import difflib
 import shlex
 import time
@@ -17,6 +18,7 @@ from datetime import datetime
 from typing import Awaitable, Callable
 
 import config
+import state as st
 from adapters import AGENTS, AgentError
 
 
@@ -204,7 +206,7 @@ async def _usage(office, args):
          aliases=("staff", "roster"))
 async def _agents(office, args):
     names = ["manager"] + list(AGENTS)
-    agents = [AGENTS["claude"] if n == "manager" else AGENTS[n] for n in names]
+    agents = [AGENTS[office.manager_name] if n == "manager" else AGENTS[n] for n in names]
     versions = await asyncio.gather(*(a.version() if a.available else _none() for a in agents))
     calls = {r["agent"]: r for r in office.room.usage(this_session=True)}
     errs = {r["agent"]: r["error"] for r in office.room.db.execute(
@@ -214,10 +216,11 @@ async def _agents(office, args):
     for n, a, v in zip(names, agents, versions):
         state = "online" if a.available else "not installed"
         c = calls.get(n)
-        lines.append(f"{n:<9}{a.binary:<8}{state:<15}{_cut(v or '', 26):<28}"
+        who = f"{n} ({office.manager_name})" if n == "manager" else n
+        lines.append(f"{_cut(who, 18):<19}{a.tier:<6}{(a.model or 'default'):<22}{state:<15}{_cut(v or '', 22):<24}"
                      f"{(str(c['calls']) + ' calls') if c else '0 calls'}")
         if n in errs:
-            lines.append(f"{'':<9}last error: {_cut(errs[n], 90)}")
+            lines.append(f"{'':<19}last error: {_cut(errs[n], 90)}")
     office.out.show("system", "\n".join(lines), "/agents")
 
 
@@ -312,6 +315,109 @@ async def _rounds(office, args):
         return office.out.show("system", "Usage: /rounds N   (1–10)", "error")
     office.max_rounds = int(args[0])
     office.out.show("system", f"Round cap set to {office.max_rounds} for this session.", "/rounds")
+
+
+@command("manager", "/manager [agent]", "Show or change who sits in the manager seat", idle_only=True,
+         aliases=("boss",))
+async def _manager(office, args):
+    if not args:
+        m = AGENTS[office.manager_name]
+        return office.out.show("system", f"Manager: {office.manager_name} · {m.model or 'default model'}"
+                               f" · {'keeps its session' if office.manager.persistent else 'stateless (room resent each turn)'}",
+                               "/manager")
+    err = office.set_manager(args[0].lstrip("@").lower())
+    office.out.show("system", err or f"{office.manager_name} is now the manager.",
+                    "error" if err else "/manager")
+
+
+@command("model", "/model [agent] [model|default]", "Show or set the model an agent uses")
+async def _model(office, args):
+    if not args:
+        lines = [f"{n:<8}{(a.model or 'default'):<24}{'' if a.available else 'not installed'}"
+                 for n, a in AGENTS.items()]
+        return office.out.show("system", "\n".join(lines), "/model")
+    name = args[0].lstrip("@").lower()
+    if name not in AGENTS:
+        return office.out.show("system", f"No agent called {name}.", "error")
+    opts = await office.model_options(name)
+    if len(args) == 1:
+        bad = set(office.state["unavailable"].get(name, []))
+        listed = [f"{o}{'  (unavailable)' if o in bad else ''}" for o in opts] or ["(CLI default only)"]
+        return office.out.show("system", f"{name}: {AGENTS[name].model or 'default'}\noptions: "
+                               + ", ".join(listed), "/model")
+    choice = None if args[1] == "default" else args[1]
+    if choice and choice in office.state["unavailable"].get(name, []):
+        return office.out.show("system", f"{choice} didn't work for {name} last time. "
+                               "/models check retests.", "error")
+    office.set_model(name, choice)
+    office.out.show("system", f"{name} now uses {choice or 'its default model'}.", "/model")
+
+
+@command("models", "/models [check]", "List model options; check pings each one to grey out what fails",
+         models=True)
+async def _models(office, args):
+    names = [n for n in AGENTS if n in office.roster]
+    opts = await asyncio.gather(*(office.model_options(n) for n in names))
+    if args[:1] != ["check"]:
+        lines = []
+        for n, o in zip(names, opts):
+            bad = set(office.state["unavailable"].get(n, []))
+            lines.append(f"{n:<8}" + ", ".join(f"{x}{'✗' if x in bad else ''}" for x in o))
+        return office.out.show("system", "\n".join(lines) + "\n\n✗ = failed last check. "
+                               "/models check pings every option (one small call each).", "/models")
+    office.out.status("checking models")
+    results = []
+
+    async def probe(n, model):
+        agent = copy.copy(AGENTS[n])
+        agent.model = model
+        try:
+            await office.call(n, "ping", agent, "Reply with exactly: pong", timeout=120)
+            return n, model, None
+        except AgentError as e:
+            return n, model, str(e)
+    for n, o in zip(names, opts):
+        if n == "fm":
+            continue
+        results += await asyncio.gather(*(probe(n, m) for m in o))
+    for n in names:
+        office.state["unavailable"][n] = [m for (a, m, err) in results if a == n and err]
+    st.save(office.state)
+    office.out.refresh()
+    lines = [f"{'✓' if not err else '✗'} {n:<8}{m:<26}{_cut(err or '', 70)}" for n, m, err in results]
+    office.out.show("system", "\n".join(lines), "/models check")
+
+
+@command("privacy", "/privacy [on|off|refresh]", "Privacy tiers: what's private and who may see it")
+async def _privacy(office, args):
+    p = office.privacy
+    if args[:1] == ["off"]:
+        p.enabled = False
+        office.room.post("system", "note", "privacy guard turned off for this session")
+    elif args[:1] == ["on"]:
+        p.enabled = True
+    elif args[:1] == ["refresh"]:
+        p.refresh()
+        AGENTS["claude"].deny = p.deny_rules()
+    files = p.files()
+    lines = [f"guard: {'ON' if p.enabled else 'OFF (this session only)'} · blocked so far: {p.blocked}", "",
+             "tiers:"] + [f"  {n:<8}{a.tier:<7}{'may see private notes' if a.tier == 'local' else 'blocked from private notes'}"
+                          for n, a in AGENTS.items()]
+    lines += ["", f"private notes ({len(files)}):"] + ([f"  {f.name}" for f in files] or ["  none"])
+    lines += ["", "Private = listed in PRIVATE_PATHS, or a note under PRIVATE_SCAN_DIRS with",
+              "`private: true` or a #private tag. Cloud calls containing their text are blocked;",
+              "Claude workers also can't open them. /privacy refresh rescans after you tag notes."]
+    office.out.show("system", "\n".join(lines), "/privacy")
+
+
+@command("outputs", "/outputs", "Files the agents produced this session", aliases=("files",))
+async def _outputs(office, args):
+    rows = office.room.outputs()
+    if not rows:
+        return office.out.show("system", "No files yet. Long code blocks are saved here automatically.",
+                               "/outputs")
+    lines = [f"{r['agent']:<8}{r['lines']:>5} lines  {r['path']}" for r in rows]
+    office.out.show("system", "\n".join(lines), "/outputs")
 
 
 @command("clear", "/clear", "Clear the feed (the room keeps everything)", aliases=("cls",))
