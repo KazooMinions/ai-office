@@ -168,6 +168,7 @@ class Agent:
     persistent: bool = False       # set by for_manager() when the CLI can resume a session
     session_id: str | None = None
     add_dirs: list = field(default_factory=list)   # extra folders it may read (attachments)
+    images: list = field(default_factory=list)     # attached pictures, for models that take them
 
     @property
     def available(self) -> bool:
@@ -233,6 +234,8 @@ class ClaudeAgent(Agent):
             cmd += ["--permission-mode", "default"]
         if self.model:
             cmd += ["--model", self.model]
+        if tools == "" and self.images:
+            tools = "Read"                     # so a tool-less manager can look at the picture
         if tools is not None:
             cmd += ["--tools", tools]
         if self.deny and tools:
@@ -401,6 +404,7 @@ class CodexAgent(Agent):
                    "--skip-git-repo-check", "--ephemeral", "-C", str(where), "-o", path]
             if self.model:
                 cmd += ["-m", self.model]
+            cmd += [f"--image={p}" for p in self.images]
             await _run(cmd + ["-"], prompt if raw else _compose(prompt, context, write=write,
                                                                 test_cmd=test_cmd),
                        timeout, where, on_line=on_line)
@@ -561,6 +565,10 @@ class OllamaAgent(Agent):
         msgs = [] if raw else [{"role": "system", "content": config.HOUSE_RULES}]
         text = prompt if raw else (("## Context\n" + context + "\n\n") if context else "") + "## Your task\n" + prompt
         msgs.append({"role": "user", "content": text})
+        if self.images:
+            import base64
+            msgs[-1]["images"] = [base64.b64encode(open(p, "rb").read()).decode() for p in self.images
+                                  if os.path.getsize(p) < 20_000_000]
         body = {"model": model, "messages": msgs, "stream": True,
                 "options": {"num_ctx": config.OLLAMA_NUM_CTX}}
         parts, stats, thought = [], {}, [0]
@@ -581,7 +589,17 @@ class OllamaAgent(Agent):
                 stats["error"] = ev["error"]
             if ev.get("done"):
                 stats.update(ev)
-        await _http_stream(config.OLLAMA_URL, "/api/chat", body, timeout, on_line)
+        try:
+            await _http_stream(config.OLLAMA_URL, "/api/chat", body, timeout, on_line)
+        except AgentError as e:
+            stats["error"] = str(e)
+        if stats.get("error") and msgs[-1].get("images") and re.search(r"image|vision|multimodal",
+                                                                       stats["error"], re.I):
+            # this model can't see pictures: ask again without them, and say so
+            msgs[-1].pop("images")
+            msgs[-1]["content"] += "\n\n(An image was attached, but you can't see images. Say so briefly.)"
+            parts.clear(); stats.clear()
+            await _http_stream(config.OLLAMA_URL, "/api/chat", body, timeout, on_line)
         if stats.get("error"):
             raise AgentError(f"ollama: {stats['error']}")
         answer = "".join(parts).strip()

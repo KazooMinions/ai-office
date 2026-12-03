@@ -489,6 +489,34 @@ async def test_tui():
         app.office.remove_staff("gem")
         await pilot.pause(0.3)
         assert "gem" not in app.cards
+        # copying: selecting text in the prompt puts it on the clipboard at once (iTerm keeps Cmd+C)
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "copy just this"
+        await pilot.press("ctrl+shift+a")
+        await pilot.pause(0.2)
+        assert (TMP / "clip.txt").read_text() == "copy just this", (TMP / "clip.txt").read_text()[:60]
+        prompt.value = ""
+        # pasting a picture: Ctrl+V turns the clipboard picture into [image 1], sent as an attachment
+        import attach
+        pic = TMP / "shot.png"
+        pic.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        real_clip = attach.clipboard_file
+        attach.clipboard_file = lambda folder: pic
+        try:
+            await pilot.press(*"@gpt what is this ", "ctrl+v")
+            await pilot.pause(0.2)
+            assert prompt.value == "@gpt what is this [image 1] ", prompt.value
+            await pilot.press("enter")
+            await pilot.pause(1.0)
+        finally:
+            attach.clipboard_file = real_clip
+        con = Console(record=True, width=200, file=open("/dev/null", "w"))
+        for w in list(app.query_one("#feed").children)[-6:]:
+            con.print(getattr(w, "content", ""))
+        feed_text = con.export_text()
+        assert "what is this [image 1]" in feed_text, "the feed shows the short token"
+        assert "attached: shot.png (image)" in feed_text, feed_text[-500:]
+        assert adapters.AGENTS["gpt"].images and adapters.AGENTS["gpt"].images[0].endswith("shot.png")
         # 🪩 typing "disco" throws a party: an overlay, no message to the office, any key ends it
         import disco
         before = len(app.office.room.history())

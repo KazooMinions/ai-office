@@ -25,6 +25,7 @@ from textual.widgets import (Collapsible, Footer, Input, Label, ListItem, ListVi
                              Static)
 from textual.widgets.option_list import Option
 
+import attach
 import config
 import disco
 from adapters import AGENTS
@@ -165,7 +166,12 @@ class Seat(Static):
 
 
 class PromptInput(Input):
-    """The prompt box. Up/Down/Tab drive the slash-command menu while it's open."""
+    """The prompt box. Up/Down/Tab drive the slash-command menu while it's open.
+
+    Copying: iTerm keeps Cmd+C for itself and never tells the app, so text selected here is put
+    on the clipboard as soon as it's selected; Cmd+C (or Ctrl+C) then has it. Pasting: Ctrl+V
+    attaches a picture on the clipboard (a screenshot, a copied image or file), else pastes text.
+    """
     async def _on_key(self, event):
         moves = {"up": -1, "down": 1}
         if event.key in moves and (self.app.menu_move(moves[event.key])
@@ -174,6 +180,42 @@ class PromptInput(Input):
         if event.key == "tab" and self.app.menu_complete():
             event.prevent_default(); event.stop(); return
         await super()._on_key(event)
+
+    def action_select_all(self):
+        super().action_select_all()
+        self.copy_selection()
+
+    def _watch_selection(self, selection):
+        super()._watch_selection(selection)
+        if not self._selecting:              # keyboard selection (shift+arrows, select all)
+            self.copy_selection()
+
+    async def _on_mouse_up(self, event):
+        await super()._on_mouse_up(event)
+        self.copy_selection()
+
+    async def _on_mouse_release(self, event):
+        await super()._on_mouse_release(event)
+        self.copy_selection()
+
+    def copy_selection(self):
+        text = self.selected_text
+        if not text:
+            self._copied = None
+        elif text != getattr(self, "_copied", None):
+            self._copied = text
+            self.app.copy_to_clipboard(text)
+
+    def action_paste(self):
+        self.app.paste_clipboard()
+
+    def _on_paste(self, event):
+        """Cmd+V in the terminal. Several lines are kept (shown as ⏎); an empty paste usually means
+        the clipboard holds a picture, which the terminal can't type, so attach it instead."""
+        event.stop()
+        if not event.text.strip():
+            return self.app.paste_clipboard(text=False)
+        self.replace(event.text.strip("\n").replace("\r\n", "\n").replace("\n", " ⏎ "), *self.selection)
 
 
 class Sink:
@@ -224,6 +266,7 @@ def make_msg(speaker: str, text: str, kind: str):
 
 class OfficeApp(App):
     TITLE = "AI Office"
+    ALLOW_SELECT = False      # mouse selection only in the prompt box (its own); Option-drag still works
     CSS = """
     Screen { background: #121212; }
     #top { height: 4; padding: 0 1; background: #1a1a1a; border-bottom: solid #2a2a2a; }
@@ -281,6 +324,7 @@ class OfficeApp(App):
         self.hist_pos: int | None = None      # index into history while browsing with ↑↓
         self.draft = ""
         self.run_started = 0.0
+        self.pasted: dict[str, Path] = {}     # "[image 1]" → the file it stands for
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -300,7 +344,7 @@ class OfficeApp(App):
                 yield OptionList(id="cmds")
                 yield Static(id="busy")
                 yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @ollama @fm to ask one · "
-                                        "drag a file in to attach · ↑ history · Ctrl+G editor", id="prompt")
+                                        "drag a file in or Ctrl+V a picture · ↑ history · Ctrl+G editor", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
                 yield Static(id="ctx")
@@ -581,7 +625,49 @@ class OfficeApp(App):
         if disco.is_trigger(line):
             return self.party()
         if line:
-            self.send(line)
+            self.send(self.expand_pasted(line), shown=line)
+
+    # ---- clipboard ----
+    def copy_to_clipboard(self, text: str):
+        """Textual copies with an escape code that iTerm blocks unless "Applications in terminal
+        may access clipboard" is on, so also copy the macOS way."""
+        super().copy_to_clipboard(text)
+        try:
+            subprocess.run(config.CLIPBOARD_CMD, input=text, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def paste_clipboard(self, text: bool = True):
+        """Ctrl+V: a picture or a file copied in Finder becomes [image N] / [file N] in the prompt
+        (sent as an attachment); otherwise the clipboard's text is pasted."""
+        prompt = self.query_one("#prompt", Input)
+        try:
+            path = attach.clipboard_file(self.office.session_dir() / "attachments")
+        except (OSError, subprocess.SubprocessError):
+            path = None
+        if path:
+            kind = "image" if path.suffix.lower() in attach.IMAGES else "file"
+            token = f"[{kind} {len(self.pasted) + 1}]"
+            self.pasted[token] = path
+            pad = "" if not prompt.value or prompt.value[:prompt.cursor_position].endswith(" ") else " "
+            prompt.replace(f"{pad}{token} ", *prompt.selection)
+            self.notify(f"{token} {path.name} attached. It's sent with your message.", timeout=4)
+        elif text:
+            try:
+                clip = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                clip = self.clipboard
+            if clip.strip():
+                prompt.replace(clip.strip("\n").replace("\r\n", "\n").replace("\n", " ⏎ "),
+                               *prompt.selection)
+        else:
+            self.notify("Nothing to paste: no picture or file on the clipboard.", timeout=3)
+
+    def expand_pasted(self, line: str) -> str:
+        """[image 1] → @"/path/to/pasted-1.png", which the attachment code picks up."""
+        for token, path in self.pasted.items():
+            line = line.replace(token, f'@"{path}"')
+        return line
 
     def party(self):
         """🪩 Easter egg: nothing is sent to the office, the staff just dance for a bit."""
@@ -637,11 +723,12 @@ class OfficeApp(App):
         prompt.focus()
         self.send("/" + event.option.id)
 
-    def send(self, line: str, echo: bool = True):
+    def send(self, line: str, echo: bool = True, shown: str | None = None):
         if echo:
-            self.add_msg("you", line, "")
-            if not self.history or self.history[-1] != line:
-                self.history.append(line)
+            shown = shown or line
+            self.add_msg("you", shown, "")
+            if not self.history or self.history[-1] != shown:
+                self.history.append(shown)
         self.hist_pos = None
         self.run_worker(self.run_line(line), group="office" if is_long(line) else "cmd")
 

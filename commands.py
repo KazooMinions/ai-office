@@ -199,7 +199,11 @@ HOW TO
                           worktree), tests run on every change, and you /diff, /apply or /reject.
                           /race <task> has every agent try; /review checks your changes.
   Earlier conversations   /sessions lists them, /resume N picks one up again.
-  Copy an answer          /copy (or Ctrl+Y). Selecting text with the mouse needs Option-drag.
+  Copy an answer          /copy (or Ctrl+Y). Text you select in the prompt box is copied right
+                          away, so Cmd+C just works. Elsewhere on screen, Option-drag selects.
+  Send a picture          Ctrl+V pastes a screenshot or copied image as [image 1]; it goes with
+                          your message. Dragging a file in works too. Claude, GPT, Gemini and
+                          vision models in Ollama (gemma4) can see it.
   Keep notes private      Private notes only go to local seats: fm ("system") and ollama (not
                           its -cloud models). Cloud calls that quote them are blocked. /privacy.
   Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.

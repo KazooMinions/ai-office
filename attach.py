@@ -17,7 +17,8 @@ from pathlib import Path
 
 import config
 
-IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tiff", ".bmp"}
+IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tiff", ".tif", ".bmp"}
+NATIVE = {".png", ".jpg", ".jpeg"}      # what every vision model reads; others are converted with sips
 TEXTUTIL = {".docx", ".doc", ".rtf", ".rtfd", ".odt", ".html", ".htm", ".webarchive"}
 MAX_TEXT_BYTES = 5_000_000
 PREVIEW = 600
@@ -50,6 +51,11 @@ class Attached:
     files: list = field(default_factory=list)
     private: set = field(default_factory=set)   # private notes the attachments quote
     dirs: list = field(default_factory=list)    # folders agents need read access to
+
+    @property
+    def images(self) -> list[Path]:
+        """Attached pictures (PNG/JPEG copies), for models that take images directly."""
+        return [a.saved for a in self.files if a.kind == "image" and a.saved]
 
 
 def _resolve(raw: str, base: Path) -> Path | None:
@@ -119,9 +125,7 @@ def expand(prompt: str, paths: list[Path], folder: Path, privacy=None) -> Attach
             cut = "\n…(cut)" if len(text) > FULL_CHARS else ""
             full.append(f"### {p.name}\n{text[:FULL_CHARS]}{cut}")
         elif kind == "image":
-            a.saved = folder / p.name
-            if a.saved != p:
-                shutil.copy2(p, a.saved)
+            a.saved = _image_copy(p, folder)
             ref.append(f"### {p.name} (image)\nSaved at `{a.saved}`. Open it with your file tools to see it.")
             inline.append(f"### {p.name}\n(an image; fm can't see images)")
             full.append(f"### {p.name}\n(an image at {a.saved})")
@@ -132,3 +136,50 @@ def expand(prompt: str, paths: list[Path], folder: Path, privacy=None) -> Attach
     head = "\n\n## Attached files\n"
     return Attached(prompt + head + "\n\n".join(ref), prompt + head + "\n\n".join(inline),
                     prompt + head + "\n\n".join(full), files, private, [folder])
+
+
+def _image_copy(p: Path, folder: Path) -> Path:
+    """A PNG/JPEG copy of an image in the attachments folder (HEIC, TIFF… are converted)."""
+    if p.suffix.lower() in NATIVE:
+        dest = folder / p.name
+        if dest != p:
+            shutil.copy2(p, dest)
+        return dest
+    dest = folder / f"{p.stem}.png"
+    r = subprocess.run(["sips", "-s", "format", "png", str(p), "--out", str(dest)],
+                       capture_output=True, timeout=60) if shutil.which("sips") else None
+    if r is None or r.returncode or not dest.exists():
+        dest = folder / p.name
+        shutil.copy2(p, dest)
+    return dest
+
+
+_PNG_FROM_CLIPBOARD = """
+set f to open for access POSIX file "{dest}" with write permission
+set eof f to 0
+write (the clipboard as «class PNGf») to f
+close access f
+"""
+
+
+def clipboard_file(folder: Path) -> Path | None:
+    """What's on the macOS clipboard, as a file to attach: a screenshot or copied picture is
+    saved as PNG in folder; a file copied in Finder is returned as is. None if it's just text."""
+    def osa(script: str) -> str:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    if not shutil.which("osascript"):
+        return None
+    info = osa("clipboard info")
+    if "furl" in info:
+        p = Path(osa("POSIX path of (the clipboard as «class furl»)"))
+        if p.is_file():
+            return p
+    if any(k in info for k in ("PNGf", "TIFF", "JPEG", "GIFf", "8BPS", "public.png")):
+        folder.mkdir(parents=True, exist_ok=True)
+        n = 1 + sum(1 for _ in folder.glob("pasted-*.png"))
+        dest = folder / f"pasted-{n}.png"
+        osa(_PNG_FROM_CLIPBOARD.format(dest=str(dest).replace('"', '\\"')))
+        if dest.exists() and dest.stat().st_size > 0:
+            return dest
+    return None

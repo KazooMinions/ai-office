@@ -602,8 +602,11 @@ class Office:
         return att.inline if name == "fm" else att.full
 
     def _set_attachment_dirs(self, att: Attached | None):
-        for a in AGENTS.values():
+        """Give every agent (and the manager) read access to this request's attachments, and
+        its pictures for the models that take images directly."""
+        for a in [*AGENTS.values(), self.manager]:
             a.add_dirs = list(att.dirs) if att else []
+            a.images = [str(p) for p in att.images] if att else []
 
     async def handle(self, prompt: str, att: Attached | None = None):
         att = att or Attached(prompt, prompt, prompt)

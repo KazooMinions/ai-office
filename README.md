@@ -37,9 +37,11 @@ office --plain    # plain terminal version
 
 Type a request. In **auto** mode (the default), short questions get a quick answer straight from the manager's model, and real work (writing, code, research, anything long) goes to the team. `/mode quick|team|auto` changes that. `@gemini …` (or `@gpt`, `@claude`, `@fm`) asks one agent directly.
 
-**Attach files** by dragging them into the prompt or typing `@path/to/file`. PDFs, Word/RTF/HTML, text and images all work. Small files go into the prompt; long ones are saved as text and agents read them with their own tools, so the manager isn't sent the whole document.
+**Attach files** by dragging them into the prompt or typing `@path/to/file`. **Paste a picture** with **Ctrl+V**: a screenshot (Cmd+Ctrl+Shift+4) or a copied image shows up as `[image 1]` and goes with your message. Claude, GPT, Gemini and Ollama vision models (gemma4) see it directly; models that can't see images say so. PDFs, Word/RTF/HTML, text and images all work. Small files go into the prompt; long ones are saved as text and agents read them with their own tools, so the manager isn't sent the whole document.
 
-Keys: **↑↓** earlier prompts · **Ctrl+G** write a long prompt in `$EDITOR` · **Ctrl+Y** copy the last answer · **Esc** stop · **Ctrl+E** save minutes and quit · **Ctrl+Q** quit · **Ctrl+B** side panel · **Ctrl+L** clear the feed. Long runs end with a macOS notification.
+Text you select in the prompt box goes on the clipboard right away, because iTerm keeps Cmd+C for itself and never passes it to the app. Elsewhere, Option-drag selects as usual.
+
+Keys: **↑↓** earlier prompts · **Ctrl+V** paste a picture or text · **Ctrl+G** write a long prompt in `$EDITOR` · **Ctrl+Y** copy the last answer · **Esc** stop · **Ctrl+E** save minutes and quit · **Ctrl+Q** quit · **Ctrl+B** side panel · **Ctrl+L** clear the feed. Long runs end with a macOS notification.
 
 | Command | Does |
 |---|---|
