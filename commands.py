@@ -27,7 +27,7 @@ import attach
 import config
 import project
 import state as st
-from adapters import AGENTS, LIMITS, AgentError
+from adapters import AGENTS, KINDS, LIMITS, AgentError, strengths
 
 
 @dataclass
@@ -193,6 +193,8 @@ HOW TO
                           claude orange · gemini blue · gpt white · ollama lavender.
                           fm can't manage. A local manager (ollama) may see private notes.
   Pick a model            Use the dropdown left of each name. Choices are saved.
+  Add an AI               Click ＋ add staff under the cards: another Ollama model, any
+                          OpenAI-compatible API (key kept in your Keychain), or any AI CLI. /staff
   Work on code            /cd ~/your/project, then /write on: agents edit their own copy (a git
                           worktree), tests run on every change, and you /diff, /apply or /reject.
                           /race <task> has every agent try; /review checks your changes.
@@ -329,7 +331,7 @@ def build_brief(office) -> str:
         _cut(final["content"], 1500) if final else "(none yet)", "",
         "## Recent requests this session",
         *([f"- {_cut(p['content'], 120)}" for p in prompts] or ["- none"]),
-        "", "## Staff", *[f"- {n}: {config.STRENGTHS[n]}" for n in office.roster],
+        "", "## Staff", *[f"- {n}: {strengths(n)}" for n in office.roster],
     ]
     return "\n".join(out) + "\n"
 
@@ -818,6 +820,78 @@ async def _race(office, args):
     if not args:
         return office.out.show("system", "Usage: /race <task>   (needs a git project; /cd into one)", "error")
     await office.race(" ".join(args))
+
+
+# ---------------- staff ----------------
+
+STAFF_USAGE = """/staff                                   list the staff
+/staff add ollama NAME MODEL             another local Ollama model as its own seat
+/staff add api NAME URL MODEL [--key-env VAR]
+                                         an OpenAI-compatible API (OpenRouter, Groq, LM Studio…)
+/staff add cli NAME [--local] -- COMMAND   any CLI: prompt on stdin, or {prompt} in the command
+/staff remove NAME
+Options for add: --good-at "what it's good at"   --can-manage
+API keys: use the + button in the dashboard (saved to the macOS Keychain), or --key-env VAR.
+Never type a key into a command."""
+
+
+def _flag(args: list[str], name: str, has_value=True):
+    if name not in args:
+        return None
+    i = args.index(name)
+    val = args[i + 1] if has_value and i + 1 < len(args) else True
+    del args[i: i + (2 if has_value else 1)]
+    return val
+
+
+@command("staff", "/staff [add|remove …]", "List, add or remove staff: Ollama models, APIs, any AI CLI",
+         idle_only=True, aliases=("hire",))
+async def _staff(office, args):
+    if not args:
+        lines = [f"{n:<10}{a.tier:<7}{type(a).__name__.replace('Agent', '').lower():<9}"
+                 f"{(a.model or 'default'):<24}{'added' if a.custom else 'built-in'}"
+                 f"{'' if a.available else '  (not available)'}" for n, a in AGENTS.items()]
+        return office.out.show("system", "\n".join(lines) + "\n\n" + STAFF_USAGE, "/staff")
+    sub, rest = args[0].lower(), list(args[1:])
+    if sub in ("remove", "rm", "fire"):
+        if not rest:
+            return office.out.show("system", "Usage: /staff remove NAME", "error")
+        err = office.remove_staff(rest[0].lstrip("@").lower())
+        return office.out.show("system", err or f"{rest[0]} removed.", "error" if err else "/staff")
+    if sub != "add":
+        return office.out.show("system", STAFF_USAGE, "error")
+    command_part = None
+    if "--" in rest:
+        i = rest.index("--")
+        command_part, rest = " ".join(shlex.quote(x) if " " in x else x for x in rest[i + 1:]), rest[:i]
+    good = _flag(rest, "--good-at")
+    key_env = _flag(rest, "--key-env")
+    manage = bool(_flag(rest, "--can-manage", has_value=False))
+    local = bool(_flag(rest, "--local", has_value=False))
+    if any(a.startswith("--key") for a in rest) or any(re.match(r"(sk|gsk|or)-[A-Za-z0-9]{10,}", a) for a in rest):
+        return office.out.show("system", "Don't put API keys in commands. Use the + button (Keychain) or "
+                               "--key-env VAR.", "error")
+    if not rest or rest[0] not in KINDS:
+        return office.out.show("system", STAFF_USAGE, "error")
+    kind = rest[0]
+    spec = {"kind": kind, "name": rest[1].lower() if len(rest) > 1 else "", "strengths": good,
+            "can_manage": manage}
+    if kind == "ollama":
+        spec["model"] = rest[2] if len(rest) > 2 else None
+    elif kind == "api":
+        if len(rest) < 4:
+            return office.out.show("system", "Usage: /staff add api NAME URL MODEL [--key-env VAR]", "error")
+        spec.update(base=rest[2], model=rest[3], key=f"env:{key_env}" if key_env else None)
+    else:
+        if not command_part:
+            return office.out.show("system", "Usage: /staff add cli NAME [--local] -- COMMAND", "error")
+        spec.update(command=command_part, local=local)
+    err = office.add_staff(spec)
+    if err:
+        return office.out.show("system", err, "error")
+    a = AGENTS[spec["name"]]
+    office.out.show("system", f"{a.name} joined ({kind}, {a.tier}{', can manage' if a.can_manage else ''}). "
+                    f"Try @{a.name} hello." + ("" if a.available else "  (but it isn't available yet)"), "/staff")
 
 
 # keep the menu tidy: housekeeping commands last

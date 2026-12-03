@@ -13,7 +13,7 @@ Each agent runs through its **official CLI in headless mode** on your own subscr
 | ollama | local open models via Ollama (Gemma, Llama…) | private work with a real context window; free, no limits |
 | fm | Apple's on-device Foundation Model (`fm respond`) | private notes, quick small tasks |
 
-Any seat whose CLI isn't installed is left out. Any agent except fm (whose context is too small) can sit in the manager seat. To swap, drag its name onto the seat in the dashboard, or use `/manager gemini`. The AI OFFICE title takes the manager's color.
+Any seat whose CLI isn't installed is left out. Click **＋ add staff** under the cards (or use `/staff`) to add more: see [Adding staff](#adding-staff). Any agent except fm (whose context is too small) can sit in the manager seat. To swap, drag its name onto the seat in the dashboard, or use `/manager gemini`. The AI OFFICE title takes the manager's color.
 
 ## Setup
 
@@ -55,10 +55,29 @@ Keys: **↑↓** earlier prompts · **Ctrl+G** write a long prompt in `$EDITOR` 
 | `/rounds [N]`, `/manager [agent]` | worker-round cap; who sits in the manager seat |
 | `/model [agent] [model]`, `/models [check]` | an agent's model (also the picker on each card); test all options |
 | `/privacy [on\|off\|refresh]`, `/outputs` | privacy tiers; files the agents produced |
+| `/staff [add\|remove …]` | add or remove seats (also the ＋ under the cards) |
 | `/cd [folder]` | the project the agents work in |
 | `/write [on\|off]`, `/diff`, `/apply`, `/reject` | write mode (below) |
 | `/test [cmd]`, `/review [agent…] [ref]`, `/race <task>` | run tests; have another model review; best of 3 |
 | `/clear`, `/end`, `/quit` | clear the feed · save minutes and quit · quit |
+
+## Adding staff
+
+**＋ add staff** at the bottom of the staff list opens a form. Each new seat gets its own card, model picker and `@name`, and the manager can delegate to it.
+
+- **Ollama model**: anything you've pulled (`ollama pull qwen3`). Runs on your Mac, so it's a local seat.
+- **OpenAI-compatible API**: presets for DeepSeek, OpenRouter, Groq, Mistral, LM Studio and Ollama's `/v1`, or type any base URL. Paste your key into the form. It goes to the **macOS Keychain** (`ai-office:<name>`) and never into a file, `state.json` or the repo. Remote APIs are cloud seats, so they never see private notes.
+- **Any AI CLI**: a command that reads the prompt on stdin, or has `{prompt}` where it belongs (`llm -m mistral`, `ollama run qwen3`). Tick "runs on this Mac" only if it really does.
+
+**Test** sends a one-word request before you add it. The same from the prompt:
+
+```text
+/staff                                          # who's on staff
+/staff add ollama qwen qwen3:8b
+/staff add api deepseek https://api.deepseek.com/v1 deepseek-chat --key-env DEEPSEEK_API_KEY
+/staff add cli llm --local -- llm -m mistral
+/staff remove qwen                              # also deletes its Keychain key
+```
 
 ## Working on code
 
@@ -123,7 +142,7 @@ Agents are **cloud** (claude, gemini, gpt, fm on `pcc`, Ollama `-cloud` models) 
 - `project.py`: projects and `.office.toml`, git worktrees, the sandboxed test runner.
 - `attach.py`: files in prompts. `room.py`: SQLite log of messages, tasks, calls and sessions (`office.db`, never committed).
 - `commands.py`: the command registry; both front ends send every typed line to `dispatch()`.
-- `tui.py`: the Textual dashboard. `mcp_server.py`: the MCP server. `privacy.py`: privacy tiers.
+- `tui.py`: the Textual dashboard; `staff_ui.py`: the add-staff form. `mcp_server.py`: the MCP server. `privacy.py`: privacy tiers.
 - Memory: `/end` writes meeting minutes to your Obsidian vault, and the next session loads the newest ones.
 
 Claude calls run with `--strict-mcp-config` and a short custom system prompt. Without these, each headless call loads Claude Code's full system prompt and every MCP server you have configured, which measured roughly 85k tokens for a one-word reply.

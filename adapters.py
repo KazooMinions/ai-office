@@ -18,9 +18,15 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 
 import config
@@ -156,6 +162,9 @@ class Agent:
     can_manage: bool = True
     can_write: bool = True         # can edit files in write mode
     has_tools: bool = True         # can open files itself (else attachments are given as text)
+    strengths: str = ""            # what the manager is told (built-ins use config.STRENGTHS)
+    hue: str = "#b0b0b0"           # dashboard color
+    custom: bool = False           # added with + / /staff add (saved in state.json)
     persistent: bool = False       # set by for_manager() when the CLI can resume a session
     session_id: str | None = None
     add_dirs: list = field(default_factory=list)   # extra folders it may read (attachments)
@@ -581,6 +590,207 @@ class OllamaAgent(Agent):
         return Result.of(answer, stats.get("prompt_eval_count"), stats.get("eval_count"))
 
 
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+KEYCHAIN_ACCOUNT = "ai-office"
+
+
+def keychain_set(name: str, secret: str):
+    """Store an API key in the macOS Keychain. Goes through `security -i` on stdin, so the key
+    never appears in a process list or a file."""
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=:-]{8,512}", secret):
+        raise AgentError("That doesn't look like an API key (letters, digits and ._-+/=: only).")
+    cmd = f'add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s "ai-office:{name}" -w "{secret}"\n'
+    r = subprocess.run(["security", "-i"], input=cmd, text=True, capture_output=True)
+    if r.returncode != 0 or "error" in (r.stderr or "").lower():
+        raise AgentError("Couldn't save the key to the Keychain: " + (r.stderr or r.stdout).strip()[:200])
+
+
+def keychain_get(name: str) -> str | None:
+    r = subprocess.run(["security", "find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s",
+                        f"ai-office:{name}", "-w"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def keychain_delete(name: str):
+    subprocess.run(["security", "delete-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s",
+                    f"ai-office:{name}"], capture_output=True)
+
+
+async def _sse(url: str, body: dict | None, headers: dict, timeout: int, on_event=None, who="api"):
+    """POST JSON and read a server-sent-event stream (OpenAI style), or GET JSON when body is None.
+    Runs urllib in a thread; Esc stops reading and closes the connection."""
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+
+    def work():
+        req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json", **headers},
+                                     method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if body is None:
+                    return r.read().decode(errors="replace")
+                for raw in r:
+                    if stop.is_set():
+                        return None
+                    line = raw.decode(errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if on_event:
+                        loop.call_soon_threadsafe(on_event, ev)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            raise AgentError(f"{who}: HTTP {e.code} {detail}")
+        except (urllib.error.URLError, OSError) as e:
+            raise AgentError(f"{who}: can't reach {urllib.parse.urlsplit(url).netloc} ({getattr(e, 'reason', e)})")
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(work), timeout)
+    except asyncio.TimeoutError:
+        stop.set()
+        raise AgentError(f"{who} timed out after {timeout}s")
+    except asyncio.CancelledError:
+        stop.set()
+        raise
+
+
+@dataclass
+class APIAgent(Agent):
+    """Any OpenAI-compatible chat API: OpenRouter, Groq, DeepSeek, Mistral, Together…, or a local
+    server (LM Studio, llama.cpp, Ollama's /v1). For APIs you pay for or hold a key to; it is never
+    used to reach a subscription that only allows its own CLI.
+
+    key: None (no key), "keychain" (macOS Keychain, item "ai-office:<name>") or "env:VAR".
+    Local servers (localhost) are local tier; anything else is cloud."""
+    base: str = ""
+    key: str | None = None
+    has_tools: bool = False
+    can_write: bool = False
+    custom: bool = True
+
+    @property
+    def available(self) -> bool:
+        return bool(self.base)
+
+    def sync_tier(self):
+        host = urllib.parse.urlsplit(self.base).hostname or ""
+        self.tier = "local" if host in LOCAL_HOSTS else "cloud"
+
+    def _headers(self) -> dict:
+        secret = getattr(self, "_test_key", None)        # the + form's Test button, before saving
+        if secret:
+            pass
+        elif self.key == "keychain":
+            secret = keychain_get(self.name)
+            if not secret:
+                raise AgentError(f"{self.name}: no API key in the Keychain. Remove and re-add this staff member.")
+        elif self.key and self.key.startswith("env:"):
+            secret = os.environ.get(self.key[4:])
+            if not secret:
+                raise AgentError(f"{self.name}: ${self.key[4:]} isn't set.")
+        return {"Authorization": f"Bearer {secret}"} if secret else {}
+
+    async def version(self):
+        return urllib.parse.urlsplit(self.base).netloc
+
+    async def list_models(self):
+        try:
+            out = await _sse(self.base.rstrip("/") + "/models", None, self._headers(), 15, who=self.name)
+            return sorted(m["id"] for m in json.loads(out).get("data") or [])
+        except (AgentError, ValueError, KeyError, TypeError):
+            return [self.model] if self.model else []
+
+    def for_manager(self):
+        m = super().for_manager()
+        m.name = "manager"
+        m.key_owner = self.name
+        return m
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False,
+                  progress=None, cwd=None, write=False, test_cmd=None):
+        if not self.model:
+            raise AgentError(f"{self.name}: pick a model first.")
+        owner = getattr(self, "key_owner", self.name)
+        msgs = [] if raw else [{"role": "system", "content": config.HOUSE_RULES}]
+        text = prompt if raw else (("## Context\n" + context + "\n\n") if context else "") + "## Your task\n" + prompt
+        msgs.append({"role": "user", "content": text})
+        body = {"model": self.model, "messages": msgs, "stream": True,
+                "stream_options": {"include_usage": True}}
+        parts, usage = [], {}
+        _say(progress, f"asking {self.model}")
+
+        def on_event(ev):
+            if ev.get("error"):
+                usage["error"] = ev["error"]
+            for ch in ev.get("choices") or []:
+                piece = (ch.get("delta") or {}).get("content")
+                if piece:
+                    parts.append(piece)
+                    if len(parts) % 25 == 1:
+                        _say(progress, f"writing · {len(parts)} chunks")
+            if ev.get("usage"):
+                usage.update(ev["usage"])
+        me = copy.copy(self)
+        me.name = owner                                 # the Keychain item belongs to the seat
+        await _sse(self.base.rstrip("/") + "/chat/completions", body, me._headers(), timeout, on_event,
+                   who=owner)
+        if usage.get("error"):
+            raise AgentError(f"{owner}: {usage['error']}")
+        answer = "".join(parts).strip()
+        if not answer:
+            raise AgentError(f"{owner}: empty reply from {self.model}")
+        return Result.of(answer, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+
+
+@dataclass
+class CommandAgent(Agent):
+    """Any command-line AI tool: the prompt goes to stdin (or replaces {prompt} in the command),
+    and whatever it prints is the answer. e.g. `llm -m mistral`, `aichat`, `ollama run llama3.2`."""
+    command: str = ""
+    has_tools: bool = False
+    can_write: bool = False
+    can_manage: bool = False
+    custom: bool = True
+
+    @property
+    def available(self) -> bool:
+        try:
+            argv = shlex.split(self.command)
+        except ValueError:
+            return False
+        return bool(argv) and shutil.which(argv[0]) is not None
+
+    async def version(self):
+        return self.command
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False,
+                  progress=None, cwd=None, write=False, test_cmd=None):
+        text = prompt if raw else _compose(prompt, context)
+        argv = shlex.split(self.command)
+        stdin = text
+        if "{prompt}" in self.command:
+            argv, stdin = [a.replace("{prompt}", text) for a in argv], None
+        lines = [0]
+
+        def on_line(_):
+            lines[0] += 1
+            if lines[0] % 10 == 1:
+                _say(progress, f"writing · {lines[0]} lines")
+        _say(progress, f"running {argv[0]}")
+        out = await _run(argv, stdin, timeout, cwd or config.WORKSPACE, on_line=on_line)
+        out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out).strip()
+        if not out:
+            raise AgentError(f"{self.name}: {argv[0]} printed nothing")
+        return Result.of(out)
+
+
 ORANGE, BLUE, GREEN, GREY = "\033[38;5;173m", "\033[38;5;75m", "\033[38;5;114m", "\033[38;5;250m"
 
 AGENTS: dict[str, Agent] = {
@@ -590,6 +800,64 @@ AGENTS: dict[str, Agent] = {
     "ollama": OllamaAgent("ollama", "ollama", "\033[38;5;183m"),
     "fm": AppleFMAgent("fm", "fm", GREY),
 }
+
+
+# ---------- staff added from the dashboard (+) or /staff add; saved in state.json ----------
+
+PALETTE = ["#f0c674", "#ff87af", "#87d7d7", "#d7af87", "#afd75f", "#ff8700", "#af87ff", "#5fd7af"]
+KINDS = ("ollama", "api", "cli")
+RESERVED = {"manager", "you", "system", "all", "staff"}
+
+
+def check_name(name: str) -> str | None:
+    if not re.fullmatch(r"[a-z][a-z0-9]{1,11}", name or ""):
+        return "Name: 2–12 lowercase letters or digits, starting with a letter (you'll type @name)."
+    if name in AGENTS or name in RESERVED:
+        return f"{name} is taken."
+    return None
+
+
+def build(spec: dict) -> Agent:
+    """An Agent from a saved staff spec. Raises AgentError if the spec is unusable."""
+    name, kind = spec.get("name", ""), spec.get("kind")
+    hue = spec.get("color") or PALETTE[sum(1 for a in AGENTS.values() if a.custom) % len(PALETTE)]
+    common = dict(model=spec.get("model") or None, strengths=spec.get("strengths") or "", hue=hue,
+                  can_manage=bool(spec.get("can_manage")), custom=True)
+    if kind == "ollama":
+        a = OllamaAgent(name, "ollama", "", **common)
+    elif kind == "api":
+        if not re.match(r"https?://", spec.get("base") or ""):
+            raise AgentError("API base URL must start with http:// or https://")
+        a = APIAgent(name, "api", "", base=spec["base"].rstrip("/"), key=spec.get("key"), **common)
+    elif kind == "cli":
+        if not (spec.get("command") or "").strip():
+            raise AgentError("Command is empty.")
+        a = CommandAgent(name, shlex.split(spec["command"])[0], "", command=spec["command"],
+                         tier="local" if spec.get("local") else "cloud", **common)
+    else:
+        raise AgentError(f"Unknown kind {kind!r}: use ollama, api or cli.")
+    if hasattr(a, "sync_tier"):
+        a.sync_tier()
+    return a
+
+
+def register(spec: dict) -> Agent:
+    a = build(spec)
+    AGENTS[a.name] = a
+    return a
+
+
+def unregister(name: str):
+    a = AGENTS.get(name)
+    if a is None or not a.custom:
+        raise AgentError(f"{name} isn't added staff (built-in seats can't be removed).")
+    del AGENTS[name]
+    if isinstance(a, APIAgent) and a.key == "keychain":
+        keychain_delete(name)
+
+
+def strengths(name: str) -> str:
+    return config.STRENGTHS.get(name) or AGENTS[name].strengths or "a general assistant"
 
 
 def make_manager(name: str = "claude") -> Agent:

@@ -5,6 +5,7 @@
 import asyncio
 import json
 import subprocess
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -83,6 +84,12 @@ adapters.GeminiAgent.ask = fake_worker
 adapters.CodexAgent.ask = fake_worker
 adapters.AppleFMAgent.ask = fake_worker
 adapters.OllamaAgent.ask = fake_worker
+adapters.APIAgent.ask = fake_worker
+adapters.CommandAgent.ask = fake_worker
+KEYS = {}
+adapters.keychain_set = lambda name, secret: KEYS.__setitem__(name, secret)   # never the real Keychain
+adapters.keychain_get = lambda name: KEYS.get(name)
+adapters.keychain_delete = lambda name: KEYS.pop(name, None)
 adapters.OllamaAgent.list_models = lambda self: _models(["gemma4:latest", "gpt-oss:120b-cloud"])
 
 
@@ -279,6 +286,39 @@ async def test_flow():
     await run("/manager claude")
     await run("/mode auto")
 
+    # staff: add an Ollama model, an API and a CLI; they join the roster and the manager hears of it
+    await run("/staff add ollama llama llama3.2:3b --good-at \"quick drafts\"")
+    assert "llama" in o.roster and adapters.AGENTS["llama"].tier == "local", cap.last()
+    await run("/staff add api deep https://api.deepseek.com/v1 deepseek-chat --key-env DEEPSEEK_API_KEY --can-manage")
+    assert adapters.AGENTS["deep"].tier == "cloud" and adapters.AGENTS["deep"].key == "env:DEEPSEEK_API_KEY"
+    await run("/staff add api local http://localhost:1234/v1 qwen")
+    assert adapters.AGENTS["local"].tier == "local"
+    await run("/staff add cli echoer -- cat")
+    assert "echoer" in o.roster and adapters.AGENTS["echoer"].tier == "cloud", cap.last()
+    await run("/staff add api bad https://x.example/v1 m sk-abcdefghijklmnop")
+    assert "Don't put API keys" in cap.last()[2]
+    await run("/staff add api claude https://x/v1 m")
+    assert "taken" in cap.last()[2]
+    assert o.add_staff({"kind": "api", "name": "keyed", "base": "https://api.deepseek.com/v1",
+                        "model": "deepseek-chat"}, api_key="dummy-key-1234567890") is None
+    saved = json.loads(config.STATE_PATH.read_text())["staff"]
+    assert {s_["name"] for s_ in saved} >= {"llama", "deep", "echoer", "keyed"}
+    assert "dummy-key" not in config.STATE_PATH.read_text() and KEYS["keyed"] == "dummy-key-1234567890"
+    await run("@llama hello")
+    assert cap.last()[0] == "llama" and "llama result" in cap.last()[2], cap.last()
+    await run("/manager deep")
+    assert o.manager_name == "deep"
+    await run("/staff remove deep")
+    assert o.manager_name == "claude" and "deep" not in adapters.AGENTS
+    await run("/staff remove keyed")
+    assert "keyed" not in KEYS, "removing a seat deletes its Keychain key"
+    await run("/staff remove claude")
+    assert "built-in" in cap.last()[2]
+    o3 = Office(Capture())                           # added staff come back after a restart
+    assert "llama" in adapters.AGENTS and "llama" in o3.roster
+    for n in ("llama", "local", "echoer"):
+        await run(f"/staff remove {n}")
+
     sid = o.room.session_id
     assert await run("/end") == "quit"
     assert list(config.VAULT_DIR.glob("*AI Office minutes.md"))
@@ -428,6 +468,27 @@ async def test_tui():
         from textual.widgets import Collapsible
         assert any(isinstance(w, Collapsible) for w in feed.children), "worker results should fold"
         assert len(app.query_one("#outs").children) >= 1, "outputs list should show snake.py"
+        # ＋ add staff: the form adds an Ollama model, and its card appears
+        from staff_ui import AddStaff
+        await pilot.click("#add-staff")
+        await pilot.pause(0.4)
+        assert isinstance(app.screen, AddStaff), app.screen
+        if os.environ.get("FORM_SHOT"):                # picture of the API form with a preset
+            app.screen.query_one("#kind", Select).value = "api"
+            app.screen.query_one("#preset", Select).value = "deepseek"
+            await pilot.pause(0.3)
+            assert app.screen.query_one("#base", Input).value == "https://api.deepseek.com/v1"
+            app.save_screenshot(os.environ["FORM_SHOT"])
+            app.screen.query_one("#kind", Select).value = "ollama"
+            app.screen.query_one("#name", Input).value = ""
+        app.screen.query_one("#name", Input).value = "gem"
+        await pilot.pause(0.3)
+        await pilot.click("#add")
+        await pilot.pause(0.5)
+        assert "gem" in app.cards and "gem" in adapters.AGENTS and not isinstance(app.screen, AddStaff)
+        app.office.remove_staff("gem")
+        await pilot.pause(0.3)
+        assert "gem" not in app.cards
         # drag GEMINI's name onto the manager seat
         await pilot.mouse_down("#card-gemini .grip")
         await pilot.hover("#seat")

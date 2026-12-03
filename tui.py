@@ -43,6 +43,19 @@ ROLE = {"claude": "reasoning · critique", "gemini": "long context · research",
         "ollama": "local open model · private"}
 
 
+def hue(name: str) -> str:
+    """Dashboard color for an agent: built-ins from HUE, added staff carry their own."""
+    return HUE.get(name) or (AGENTS[name].hue if name in AGENTS else "#b0b0b0")
+
+
+def role(name: str) -> str:
+    if name in ROLE:
+        return ROLE[name]
+    a = AGENTS.get(name)
+    s = (a.strengths if a else "") or (a.model if a else "") or "added staff"
+    return s if len(s) <= 30 else s[:29] + "…"
+
+
 def bar(frac: float, width: int = 16) -> str:
     n = max(0, min(width, round(frac * width)))
     return "█" * n + "░" * (width - n)
@@ -59,7 +72,7 @@ class Grip(Static):
         a = AGENTS[self.agent]
         t = Text()
         t.append("⠿ ", style="#4a4a4a")
-        t.append(self.agent.upper(), style=f"bold {HUE[self.agent]}")
+        t.append(self.agent.upper(), style=f"bold {hue(self.agent)}")
         t.append(f" {a.tier}", style="#5a5a5a")
         if self.app.office.manager_name == self.agent:
             t.append(" ★", style="#d97757")
@@ -105,10 +118,10 @@ class AgentCard(Vertical):
         self.update_line()
 
     def update_line(self):
-        icon = {"idle": ("●", "#5a5a5a"), "working": (SPIN[self.frame % len(SPIN)], HUE[self.agent]),
+        icon = {"idle": ("●", "#5a5a5a"), "working": (SPIN[self.frame % len(SPIN)], hue(self.agent)),
                 "done": ("✓", "#87d787"), "error": ("✗", "#ff5f5f"),
                 "offline": ("○", "#444444")}[self.state]
-        text = {"offline": "not installed", "idle": ROLE[self.agent]}.get(self.state, self.detail or self.state)
+        text = {"offline": "not installed", "idle": role(self.agent)}.get(self.state, self.detail or self.state)
         text = " ".join(text.split())
         if self.state == "working":
             text = f"{time.time() - self.since:.0f}s · {text}"
@@ -117,6 +130,18 @@ class AgentCard(Vertical):
                            "#ff8787" if self.state == "error" else "#9a9a9a"))
         self.query_one(f"#line-{self.agent}", Static).update(t)
         self.query_one(Grip).refresh()
+
+
+class AddButton(Static):
+    """＋ add staff: opens the form (staff_ui.AddStaff)."""
+    ALLOW_SELECT = False
+
+    def render(self) -> Text:
+        return Text.assemble(("＋ ", "bold #d97757"), ("add staff", "#b0b0b0"),
+                             ("   Ollama · API · any AI CLI", "#4a4a4a"))
+
+    def on_click(self):
+        self.app.open_add_staff()
 
 
 class Seat(Static):
@@ -129,8 +154,8 @@ class Seat(Static):
         working = app.manager_state == "working"
         t = Text()
         t.append("MANAGER SEAT\n", style="bold #6c6c6c")
-        t.append(SPIN[app.frame % len(SPIN)] + " " if working else "★ ", style=TITLE_HUE.get(name, "#d97757"))
-        t.append(name.upper(), style=f"bold {HUE[name]}")
+        t.append(SPIN[app.frame % len(SPIN)] + " " if working else "★ ", style=TITLE_HUE.get(name, hue(name)))
+        t.append(name.upper(), style=f"bold {hue(name)}")
         t.append(f"  {a.model or 'default'}\n", style="#9a9a9a")
         hint = app.manager_detail if working else (
             f"drop to make {app.dragging} manager" if app.dragging else "drag a staff name here to swap")
@@ -214,6 +239,8 @@ class OfficeApp(App):
     .card .model { width: 18; margin-right: 1; }
     .card .grip { width: 1fr; }
     .card .line { height: 1; margin-top: 1; }
+    #add-staff { height: 3; padding: 1 1; background: #161616; border: none; }
+    #add-staff:hover { background: #2a1d16; }
     #feed { padding: 0 1; }
     .msg { margin: 1 0 0 0; padding: 0 1; background: #171717; height: auto;
            border-top: none; border-right: none; border-bottom: none; }
@@ -259,13 +286,14 @@ class OfficeApp(App):
             yield Static(BANNER, id="banner")
             yield Static(id="info")
         with Horizontal():
-            with Vertical(id="side"):
+            with VerticalScroll(id="side"):
                 yield Seat(id="seat")
                 yield Static("STAFF", classes="heading")
                 for name in AGENTS:
                     card = AgentCard(name)
                     self.cards[name] = card
                     yield card
+                yield AddButton(id="add-staff")
             with Vertical():
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
@@ -304,7 +332,7 @@ class OfficeApp(App):
         self.tick()
 
     def paint_title(self):
-        hue = TITLE_HUE.get(self.office.manager_name, "#d97757")
+        hue = TITLE_HUE.get(self.office.manager_name) or globals()["hue"](self.office.manager_name)
         self.query_one("#banner").styles.color = hue
         self.query_one(Seat).styles.border = ("round", hue)
 
@@ -319,8 +347,33 @@ class OfficeApp(App):
                 self.set_select_options(name)
         self.loading_models = False
 
+    @work
+    async def load_models_for(self, name: str):
+        if AGENTS[name].available:
+            await self.office.model_options(name)
+            if name in self.cards:
+                self.set_select_options(name)
+
+    def open_add_staff(self):
+        from staff_ui import AddStaff
+
+        def done(result):
+            if result and result.startswith("-"):
+                self.add_msg("system", f"{result[1:]} left the staff.", "")
+            elif result:
+                a = AGENTS[result]
+                self.add_msg("system", f"{result} joined the staff ({a.tier}). Try @{result} hello, or drag "
+                             f"it onto the manager seat." if a.can_manage else
+                             f"{result} joined the staff ({a.tier}). Try @{result} hello.", "")
+        self.push_screen(AddStaff(), done)
+
     def set_select_options(self, name: str):
-        sel = self.query_one(f"#sel-{name}", Select)
+        try:
+            sel = self.query_one(f"#sel-{name}", Select)
+        except NoMatches:                 # a new card still mounting, or one just removed
+            if name in self.cards and name in AGENTS:
+                self.call_after_refresh(self.set_select_options, name)
+            return
         bad = set(self.office.state["unavailable"].get(name, []))
         current = AGENTS[name].model or ""
         opts = [("default", "")] + [
@@ -361,7 +414,7 @@ class OfficeApp(App):
                 t.append(f"manager {time.time() - self.manager_since:.0f}s · {self.manager_detail[:30]}   ",
                          style=TITLE_HUE.get(self.office.manager_name, "#d97757"))
             for n, c in working:
-                t.append(f"{n} {time.time() - c.since:.0f}s", style=f"bold {HUE[n]}")
+                t.append(f"{n} {time.time() - c.since:.0f}s", style=f"bold {hue(n)}")
                 t.append(f" · {' '.join(c.detail.split())[:28]}   ", style="#8a8a8a")
             if not working and self.manager_state != "working":
                 t.append(self.busy_text)
@@ -414,7 +467,7 @@ class OfficeApp(App):
         for n, a in AGENTS.items():
             dot, col = ("✗", "#ff5f5f") if n in errs else ("●", "#87d787") if n in o.roster else ("○", "#444444")
             t.append(f"  {dot} ", style=col)
-            t.append(f"{n:<7}", style=HUE[n])
+            t.append(f"{n:<7}", style=hue(n))
             t.append(f"{a.tier:<6}{a.binary.rsplit('/', 1)[-1]}\n", style="#6c6c6c")
         self.query_one("#conn", Static).update(t)
 
@@ -451,7 +504,16 @@ class OfficeApp(App):
 
     def refresh_staff(self):
         self.query_one(Seat).refresh()
+        for name in [n for n in self.cards if n not in AGENTS]:        # removed staff
+            self.cards.pop(name).remove()
+        for name in [n for n in AGENTS if n not in self.cards]:         # new staff
+            card = AgentCard(name)
+            self.cards[name] = card
+            self.query_one("#side").mount(card, before=self.query_one("#add-staff"))
+            self.load_models_for(name)
         for name, card in self.cards.items():
+            if not card.is_mounted or not card.children:
+                continue
             card.update_line()
             if not self.loading_models and AGENTS[name].available:
                 self.set_select_options(name)
@@ -491,7 +553,11 @@ class OfficeApp(App):
 
     @on(Select.Changed)
     def model_changed(self, event: Select.Changed):
+        if not (event.select.id or "").startswith("sel-"):     # e.g. the add-staff form's dropdowns
+            return
         name = event.select.id.removeprefix("sel-")
+        if name not in AGENTS:
+            return
         value = event.value or None
         if value and value in self.office.state["unavailable"].get(name, []):
             self.add_msg("system", f"{value} didn't work for {name}. /models check retests.", "error")

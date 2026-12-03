@@ -25,6 +25,7 @@ from pathlib import Path
 import config
 import project
 import state as st
+import adapters
 from adapters import AGENTS, AgentError, make_manager
 from attach import Attached
 from privacy import Privacy
@@ -137,8 +138,12 @@ TEAM_WORDS = re.compile(
     r"step[- ]by[- ]step|in detail|thorough)\b", re.I)
 
 
+def staff_lines(roster: list[str]) -> str:
+    return "\n".join(f"- {n} (tier: {AGENTS[n].tier}): {adapters.strengths(n)}" for n in roster)
+
+
 def manager_intro(roster: list[str]) -> str:
-    lines = "\n".join(f"- {n} (tier: {AGENTS[n].tier}): {config.STRENGTHS[n]}" for n in roster)
+    lines = staff_lines(roster)
     prior = load_minutes()
     return f"""You are the senior manager of an AI office. The user posts requests in a shared room.
 You split each request into tasks, delegate them to workers, review what comes back, and
@@ -180,6 +185,12 @@ class Office:
         self.state = st.load()
         self.first_run = not config.STATE_PATH.exists()
         self.privacy = Privacy()
+        self.staff_errors = []
+        for spec in self.state.get("staff") or []:         # staff added with + / /staff add
+            try:
+                adapters.register(spec)
+            except AgentError as e:
+                self.staff_errors.append(f"{spec.get('name')}: {e}")
         self._apply_saved_models()
         AGENTS["claude"].deny = self.privacy.deny_rules()
         self.roster = [n for n, a in AGENTS.items() if a.available]
@@ -199,6 +210,7 @@ class Office:
         self.suggested = None    # the change the manager suggested applying
         self.last_applied = None
         self.told_project = None
+        self.told_roster: tuple = ()
         ws = Path(self.state.get("workspace") or config.WORKSPACE).expanduser()
         self.project = project.load(ws if ws.is_dir() else config.WORKSPACE)
         self._use_project(self.project)
@@ -280,6 +292,54 @@ class Office:
         self.state["mode"] = mode
         st.save(self.state)
         self.out.refresh()
+
+    def add_staff(self, spec: dict, api_key: str | None = None) -> str | None:
+        """Add a seat (from + in the dashboard, or /staff add). Returns an error message, or None.
+        An API key goes to the macOS Keychain; only the word "keychain" is saved in state.json."""
+        spec = {k: v for k, v in spec.items() if v not in (None, "")}
+        err = adapters.check_name(spec.get("name", ""))
+        if err:
+            return err
+        try:
+            adapters.build(spec)                        # validate before touching the Keychain
+            if api_key:
+                adapters.keychain_set(spec["name"], api_key)
+                spec["key"] = "keychain"
+            a = adapters.register(spec)
+        except AgentError as e:
+            return str(e)
+        spec["color"] = a.hue
+        self.state.setdefault("staff", []).append(spec)
+        if a.model:
+            self.state["models"][a.name] = a.model
+        st.save(self.state)
+        if a.available:
+            self.roster.append(a.name)
+        self.room.post("system", "note", f"{a.name} joined the staff ({spec['kind']}, {a.tier}).")
+        self.out.refresh()
+        return None
+
+    def remove_staff(self, name: str) -> str | None:
+        if name not in AGENTS:
+            return f"No agent called {name}."
+        if self.busy:
+            return "Can't change the staff mid-request. Esc stops it."
+        try:
+            adapters.unregister(name)
+        except AgentError as e:
+            return str(e)
+        self.state["staff"] = [s for s in self.state.get("staff") or [] if s.get("name") != name]
+        for key in ("models", "unavailable", "model_lists"):
+            self.state[key].pop(name, None)
+        if name in self.roster:
+            self.roster.remove(name)
+        if self.manager_name == name:
+            self.manager_name, self.manager = "claude", make_manager("claude")
+            self.state["manager"], self.seen = "claude", 0
+        st.save(self.state)
+        self.room.post("system", "note", f"{name} left the staff.")
+        self.out.refresh()
+        return None
 
     async def model_options(self, name: str) -> list[str]:
         cached = self.state["model_lists"].get(name)
@@ -397,6 +457,9 @@ class Office:
         if self.told_project != str(self.project.root) or not self.manager.persistent:
             extra.append("## Project\n" + self.project_context())
             self.told_project = str(self.project.root)
+        if self.manager.persistent and self.manager.session_id and tuple(self.roster) != self.told_roster:
+            extra.append("## Staff changed. Workers available now:\n" + staff_lines(self.roster))
+        self.told_roster = tuple(self.roster)
         if self.write:
             extra.append(WRITE_NOTE + (f"\nTest command: `{self.test_cmd}` (the office runs it on every "
                                        f"change and sends failures back to the worker)." if self.test_cmd
