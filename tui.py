@@ -27,6 +27,7 @@ from textual.widgets import (Collapsible, Footer, Input, Label, ListItem, ListVi
 from textual.widgets.option_list import Option
 
 import attach
+import state as st
 import config
 import disco
 import mascots
@@ -98,7 +99,6 @@ class AgentCard(Vertical):
     def compose(self) -> ComposeResult:
         a = AGENTS[self.agent]
         if self.mascot:
-            self.add_class("has-mascot")
             pic = Static(self.mascot_text(), id=f"mascot-{self.agent}", classes="mascot")
             pic.ALLOW_SELECT = False
             yield pic
@@ -114,7 +114,13 @@ class AgentCard(Vertical):
     def on_mount(self):
         if not AGENTS[self.agent].available:
             self.add_class("offline")
+        self.show_mascot(self.app.show_mascots)
         self.update_line()
+
+    def show_mascot(self, on: bool):
+        if self.mascot:
+            self.set_class(on, "has-mascot")
+            self.query_one(f"#mascot-{self.agent}").display = on
 
     def mascot_text(self) -> Text:
         return mascots.render(self.mascot, working=self.state == "working", frame=self.frame // 4,
@@ -135,6 +141,36 @@ class AgentCard(Vertical):
         self.query_one(Grip).refresh()
         if self.mascot:
             self.query_one(f"#mascot-{self.agent}", Static).update(self.mascot_text())
+
+
+class StaffHeading(Static):
+    """STAFF ▾ : the arrow opens a small menu with the show-mascots tick."""
+    ALLOW_SELECT = False
+
+    def render(self) -> Text:
+        open_ = self.app.query_one("#staff-menu").display
+        return Text.assemble(("STAFF ", "bold #6c6c6c"), ("▴" if open_ else "▾", "bold #8a8a8a"))
+
+    def on_click(self):
+        menu = self.app.query_one("#staff-menu")
+        menu.display = not menu.display
+        self.refresh()
+        self.app.query_one("#prompt").focus()
+
+
+class StaffMenu(Static):
+    """The menu under STAFF ▾. Click the line to tick or untick it."""
+    ALLOW_SELECT = False
+
+    def render(self) -> Text:
+        on = self.app.show_mascots
+        return Text.assemble(("[", "#6c6c6c"), ("✓" if on else " ", "bold #87d787"), ("] ", "#6c6c6c"),
+                             ("show mascots", "#b0b0b0"))
+
+    def on_click(self):
+        self.app.set_mascots(not self.app.show_mascots)
+        self.refresh()
+        self.app.query_one("#prompt").focus()
 
 
 class AddButton(Static):
@@ -290,6 +326,11 @@ class OfficeApp(App):
     #seat.hot { border: round #d97757; background: #2a1d16; }
     .heading { color: #6c6c6c; text-style: bold; margin: 0 0 1 0; }
     #side .heading { margin: 0; }
+    #staff-heading { width: auto; }
+    #staff-heading:hover { color: #d97757; }
+    #staff-menu { display: none; height: 1; width: 22; margin: 0 0 1 0; padding: 0 1;
+                  background: #222222; border-left: tall #d97757; }
+    #staff-menu:hover { background: #2a1d16; }
     .card { height: 4; margin-bottom: 1; padding: 0 1; background: #1a1a1a; }
     .card.has-mascot { height: 5; }
     .card .mascot { height: 3; padding-left: 21; }
@@ -342,6 +383,7 @@ class OfficeApp(App):
         self.run_started = 0.0
         self.pasted: dict[str, Path] = {}     # "[image 1]" → the file it stands for
         self.gemini_quota = ""
+        self.show_mascots = self.office.state.get("mascots", True)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -354,7 +396,8 @@ class OfficeApp(App):
         with Horizontal():
             with VerticalScroll(id="side"):
                 yield Seat(id="seat")
-                yield Static("STAFF", classes="heading")
+                yield StaffHeading(id="staff-heading", classes="heading")
+                yield StaffMenu(id="staff-menu")
                 for name in AGENTS:
                     card = AgentCard(name)
                     self.cards[name] = card
@@ -542,6 +585,14 @@ class OfficeApp(App):
             t.append(f"{n:<7}", style=hue(n))
             t.append(f"{a.tier:<6}{a.binary.rsplit('/', 1)[-1]}\n", style="#6c6c6c")
         self.query_one("#conn", Static).update(t)
+
+    def set_mascots(self, on: bool):
+        """The ✓ show mascots tick under STAFF ▾ (saved)."""
+        self.show_mascots = on
+        self.office.state["mascots"] = on
+        st.save(self.office.state)
+        for c in self.cards.values():
+            c.show_mascot(on)
 
     def update_limits(self):
         """Subscription limits: Claude reports them while it runs; agy usage is read now and then."""

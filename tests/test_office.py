@@ -490,6 +490,25 @@ async def test_tui():
         app.office.remove_staff("gem")
         await pilot.pause(0.3)
         assert "gem" not in app.cards
+        # STAFF ▾ opens a menu; its tick hides and shows the mascots, and the choice is saved
+        import state as st
+        menu = app.query_one("#staff-menu")
+        assert not menu.display and app.query_one("#mascot-claude").display
+        await pilot.click("#staff-heading")
+        await pilot.pause(0.1)
+        assert menu.display, "the arrow opens the menu"
+        await pilot.click("#staff-menu")
+        await pilot.pause(0.1)
+        assert not app.query_one("#mascot-claude").display and not app.cards["claude"].has_class("has-mascot")
+        assert st.load()["mascots"] is False
+        if os.environ.get("MASCOT_SHOT"):
+            app.save_screenshot(os.environ["MASCOT_SHOT"])
+        await pilot.click("#staff-menu")
+        await pilot.pause(0.1)
+        assert app.query_one("#mascot-claude").display and st.load()["mascots"] is True
+        await pilot.click("#staff-heading")
+        await pilot.pause(0.1)
+        assert not menu.display, "the arrow closes it again"
         # copying: selecting text in the prompt puts it on the clipboard at once (iTerm keeps Cmd+C)
         prompt = app.query_one("#prompt", Input)
         prompt.value = "copy just this"
