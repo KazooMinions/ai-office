@@ -29,6 +29,7 @@ from textual.widgets.option_list import Option
 import attach
 import config
 import disco
+import mascots
 from adapters import AGENTS, LIMITS
 from commands import REGISTRY, dispatch, is_long
 from office import Office, load_minutes
@@ -92,9 +93,15 @@ class AgentCard(Vertical):
         self.agent = name
         self.state = "idle" if AGENTS[name].available else "offline"
         self.detail, self.frame, self.since = "", 0, 0.0
+        self.mascot = mascots.which(name, AGENTS[name])
 
     def compose(self) -> ComposeResult:
         a = AGENTS[self.agent]
+        if self.mascot:
+            self.add_class("has-mascot")
+            pic = Static(self.mascot_text(), id=f"mascot-{self.agent}", classes="mascot")
+            pic.ALLOW_SELECT = False
+            yield pic
         with Horizontal(classes="row"):
             yield Select([(a.model or "default", a.model or "")], value=a.model or "",
                          allow_blank=False, compact=True, id=f"sel-{self.agent}", classes="model",
@@ -109,6 +116,10 @@ class AgentCard(Vertical):
             self.add_class("offline")
         self.update_line()
 
+    def mascot_text(self) -> Text:
+        return mascots.render(self.mascot, working=self.state == "working", frame=self.frame // 4,
+                              dim=self.state == "offline")
+
     def update_line(self):
         icon = {"idle": ("●", "#5a5a5a"), "working": (SPIN[self.frame % len(SPIN)], hue(self.agent)),
                 "done": ("✓", "#87d787"), "error": ("✗", "#ff5f5f"),
@@ -122,6 +133,8 @@ class AgentCard(Vertical):
                            "#ff8787" if self.state == "error" else "#9a9a9a"))
         self.query_one(f"#line-{self.agent}", Static).update(t)
         self.query_one(Grip).refresh()
+        if self.mascot:
+            self.query_one(f"#mascot-{self.agent}", Static).update(self.mascot_text())
 
 
 class AddButton(Static):
@@ -272,18 +285,22 @@ class OfficeApp(App):
     #busy, #info { height: 1; color: #8a8a8a; }
     #top #ctx { width: 34; padding: 1 1 0 2; border-left: solid #2a2a2a; }
     #limits { width: 38; padding: 1 1 0 2; border-left: solid #2a2a2a; }
-    #side { width: 42; padding: 1 1; border-right: solid #2a2a2a; }
+    #side { width: 42; padding: 1 1 0 1; border-right: solid #2a2a2a; }
     #seat { height: 5; padding: 0 1; margin-bottom: 1; background: #1c1714; border: round #3a2a22; }
     #seat.hot { border: round #d97757; background: #2a1d16; }
     .heading { color: #6c6c6c; text-style: bold; margin: 0 0 1 0; }
+    #side .heading { margin: 0; }
     .card { height: 4; margin-bottom: 1; padding: 0 1; background: #1a1a1a; }
+    .card.has-mascot { height: 5; }
+    .card .mascot { height: 3; padding-left: 21; }
     .card.offline { opacity: 50%; }
     .card.dragging { background: #2a1d16; }
     .card .row { height: 1; }
     .card .model { width: 18; margin-right: 1; }
     .card .grip { width: 1fr; }
     .card .line { height: 1; margin-top: 1; }
-    #add-staff { height: 3; padding: 1 1; background: #161616; border: none; }
+    .card.has-mascot .line { margin-top: 0; }
+    #add-staff { height: 1; padding: 0 1; background: #161616; border: none; }
     #add-staff:hover { background: #2a1d16; }
     #feed { padding: 0 1; }
     .msg { margin: 1 0 0 0; padding: 0 1; background: #171717; height: auto;

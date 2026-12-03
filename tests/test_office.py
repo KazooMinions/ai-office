@@ -470,6 +470,7 @@ async def test_tui():
         assert len(app.query_one("#outs").children) >= 1, "outputs list should show snake.py"
         # ＋ add staff: the form adds an Ollama model, and its card appears
         from staff_ui import AddStaff
+        assert app.query_one("#add-staff").region.bottom <= 46, "＋ add staff fits without scrolling"
         await pilot.click("#add-staff")
         await pilot.pause(0.4)
         assert isinstance(app.screen, AddStaff), app.screen
