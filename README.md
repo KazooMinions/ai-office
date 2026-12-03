@@ -10,6 +10,7 @@ Each agent runs through its **official CLI in headless mode** on your own subscr
 | claude | `claude -p` (Claude Code) | reasoning, critique, code review |
 | gemini | `agy -p` (Antigravity CLI) | long documents, research, summaries |
 | gpt | `codex exec` (Codex CLI) | code, math, a second opinion |
+| ollama | local open models via Ollama (Gemma, Llama…) | private work with a real context window; free, no limits |
 | fm | Apple's on-device Foundation Model (`fm respond`) | private notes, quick small tasks |
 
 Any seat whose CLI isn't installed is left out. Any agent except fm (whose context is too small) can sit in the manager seat. To swap, drag its name onto the seat in the dashboard, or use `/manager gemini`. The AI OFFICE title takes the manager's color.
@@ -25,7 +26,7 @@ ln -s "$PWD/bin/office" ~/.local/bin/office      # any folder on your PATH
 office doctor                                    # checks everything below and says how to fix it
 ```
 
-Sign in to each CLI once, interactively: `claude`, `agy`, `codex login`. For the on-device seat (macOS 27 with Apple Intelligence on), accept Apple's license once with `sudo fm license`. On older macOS, build the fallback bridge: `swiftc -parse-as-library -O tools/fm_ask.swift -o bin/fm-ask`.
+Sign in to each CLI once, interactively: `claude`, `agy`, `codex login`. For the Ollama seat, install [Ollama](https://ollama.com) and pull a model (`ollama pull gemma4`); the office talks to its server on `localhost:11434`. For the on-device seat (macOS 27 with Apple Intelligence on), accept Apple's license once with `sudo fm license`. On older macOS, build the fallback bridge: `swiftc -parse-as-library -O tools/fm_ask.swift -o bin/fm-ask`.
 
 ## Use
 
@@ -108,7 +109,7 @@ Worker results are folded in the feed (click to open), each with a live timer an
 
 ## Privacy tiers
 
-Agents are **cloud** (claude, gemini, gpt, and fm on `pcc`) or **local** (fm on `system`). Private notes are files listed in `PRIVATE_PATHS`, plus any note under `PRIVATE_SCAN_DIRS` with `private: true` or a `#private` tag (set both in `config_local.py`).
+Agents are **cloud** (claude, gemini, gpt, fm on `pcc`, Ollama `-cloud` models) or **local** (fm on `system`, Ollama models that run on your Mac). Put ollama in the manager seat and you can ask the team about private notes: the local manager sees them, cloud workers still can't, and its answers stay marked private. Private notes are files listed in `PRIVATE_PATHS`, plus any note under `PRIVATE_SCAN_DIRS` with `private: true` or a `#private` tag (set both in `config_local.py`).
 
 - Before every cloud call, the office checks whether the text shares 8 or more consecutive words with a private note. If it does, the call is blocked. Attached files are checked the same way.
 - Messages containing private text are marked in the room, and cloud agents see `[private: withheld]` instead.

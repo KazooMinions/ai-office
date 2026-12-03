@@ -21,6 +21,7 @@ IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tiff", ".bmp"}
 TEXTUTIL = {".docx", ".doc", ".rtf", ".rtfd", ".odt", ".html", ".htm", ".webarchive"}
 MAX_TEXT_BYTES = 5_000_000
 PREVIEW = 600
+FULL_CHARS = 60_000           # ~15k tokens: fits Ollama's 32k context with room to answer
 
 # @"path with spaces" | @path | 'quoted /path' | "quoted /path" | /path\ with\ escapes | ~/path
 TOKEN = re.compile(r"""@"([^"]+)"|@((?:\\ |[^\s])+)|'(/[^']+|~/[^']+)'|"(/[^"]+|~/[^"]+)"|"""
@@ -43,8 +44,9 @@ class Attachment:
 
 @dataclass
 class Attached:
-    prompt: str                       # what cloud agents get (big files by reference)
-    inline: str                       # what fm gets (text inline, trimmed)
+    prompt: str                       # what agents with file tools get (big files by reference)
+    inline: str                       # what fm gets (text inline, trimmed to its tiny context)
+    full: str = ""                    # what Ollama gets (text inline, up to FULL_CHARS per file)
     files: list = field(default_factory=list)
     private: set = field(default_factory=set)   # private notes the attachments quote
     dirs: list = field(default_factory=list)    # folders agents need read access to
@@ -94,9 +96,9 @@ def extract(path: Path) -> tuple[str, str]:
 def expand(prompt: str, paths: list[Path], folder: Path, privacy=None) -> Attached:
     """Build the prompt with attachments. folder: where extracted text is saved."""
     if not paths:
-        return Attached(prompt, prompt)
+        return Attached(prompt, prompt, prompt)
     folder.mkdir(parents=True, exist_ok=True)
-    ref, inline, files, private = [], [], [], set()
+    ref, inline, full, files, private = [], [], [], [], set()
     for p in paths:
         kind, text = extract(p)
         a = Attachment(p, kind, text if kind == "text" else "")
@@ -114,15 +116,19 @@ def expand(prompt: str, paths: list[Path], folder: Path, privacy=None) -> Attach
                            f"Full text saved at `{a.saved}`. Read it with your file tools.\n"
                            f"Starts:\n> " + " ".join(text[:PREVIEW].split()) + " …")
             inline.append(f"### {p.name}\n{text[:config.INLINE_ATTACH_CHARS]}")
+            cut = "\n…(cut)" if len(text) > FULL_CHARS else ""
+            full.append(f"### {p.name}\n{text[:FULL_CHARS]}{cut}")
         elif kind == "image":
             a.saved = folder / p.name
             if a.saved != p:
                 shutil.copy2(p, a.saved)
             ref.append(f"### {p.name} (image)\nSaved at `{a.saved}`. Open it with your file tools to see it.")
             inline.append(f"### {p.name}\n(an image; fm can't see images)")
+            full.append(f"### {p.name}\n(an image at {a.saved})")
         else:
             ref.append(f"### {p.name}\n(couldn't read this file: {text})")
             inline.append(ref[-1])
+            full.append(ref[-1])
     head = "\n\n## Attached files\n"
     return Attached(prompt + head + "\n\n".join(ref), prompt + head + "\n\n".join(inline),
-                    files, private, [folder])
+                    prompt + head + "\n\n".join(full), files, private, [folder])

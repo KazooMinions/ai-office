@@ -30,7 +30,12 @@ PRIVATE_PATHS: list = []                  # files or globs, e.g. "~/Notes/Money.
 PRIVATE_SCAN_DIRS: list = []              # folders to scan for `private: true` / #private notes
 
 # Context window per agent, for the dashboard's context meter (approximate).
-CONTEXT_WINDOWS = {"claude": 200_000, "gemini": 1_000_000, "gpt": 400_000, "fm": 4_096}
+CONTEXT_WINDOWS = {"claude": 200_000, "gemini": 1_000_000, "gpt": 400_000, "fm": 4_096, "ollama": 32_768}
+
+# Ollama (local open models). The seat talks to Ollama's own server on this Mac.
+OLLAMA_URL = "127.0.0.1:11434"
+OLLAMA_MODEL = None         # None = prefer gemma, else the first installed chat model
+OLLAMA_NUM_CTX = 32_768     # context the office asks Ollama for (more needs more memory)
 
 MAX_ROUNDS = 3             # hard cap on worker rounds per prompt
 MODE = "auto"              # auto: short questions go straight to one model, real work to the team
@@ -58,6 +63,9 @@ STRENGTHS = {
               "vault, then summarizing them; broad research and brainstorming.",
     "gpt":    "coding and debugging, step-by-step problem solving, math, "
               "a second opinion that differs from Claude's.",
+    "ollama": "a local open model (Ollama, e.g. Gemma) running on this Mac: private, free, no usage "
+              "limits; may see private notes; ~32k context. Fine for summaries, drafts and simple code, "
+              "weaker than the cloud models at hard reasoning. No file tools: give it the text.",
     "fm":     "Apple's on-device model: runs locally, so it is the ONLY agent allowed to handle "
               "private notes. Small and fast; tiny context (~4k tokens), weak at reasoning and code.",
 }

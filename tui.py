@@ -19,6 +19,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (Collapsible, Footer, Input, Label, ListItem, ListView, OptionList, Select,
                              Static)
@@ -33,11 +34,13 @@ BANNER = (" ▄▀█ █   █▀█ █▀▀ █▀▀ █ █▀▀ █▀�
           " █▀█ █   █▄█ █▀  █▀  █ █▄▄ ██▄")
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HUE = {"manager": "#d97757", "claude": "#e8a47c", "gemini": "#5fafff", "gpt": "#87d787",
-       "fm": "#2ec4b6", "you": "#ffffff", "system": "#8a8a8a"}
+       "fm": "#2ec4b6", "ollama": "#c3a6ff", "you": "#ffffff", "system": "#8a8a8a"}
 # The AI OFFICE title takes the manager's color.
-TITLE_HUE = {"claude": "#d97757", "gemini": "#5fafff", "gpt": "#ffffff", "fm": "#2ec4b6"}
+TITLE_HUE = {"claude": "#d97757", "gemini": "#5fafff", "gpt": "#ffffff", "fm": "#2ec4b6",
+             "ollama": "#c3a6ff"}
 ROLE = {"claude": "reasoning · critique", "gemini": "long context · research",
-        "gpt": "code · math · 2nd opinion", "fm": "on-device · private notes"}
+        "gpt": "code · math · 2nd opinion", "fm": "on-device · private notes",
+        "ollama": "local open model · private"}
 
 
 def bar(frac: float, width: int = 16) -> str:
@@ -267,7 +270,7 @@ class OfficeApp(App):
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
                 yield Static(id="busy")
-                yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @claude @fm to ask one · "
+                yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @ollama @fm to ask one · "
                                         "drag a file in to attach · ↑ history · Ctrl+G editor", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
@@ -331,6 +334,12 @@ class OfficeApp(App):
 
     # ---- live bits ----
     def tick(self):
+        try:
+            self._tick()
+        except NoMatches:                  # the timer fired while the app was closing
+            pass
+
+    def _tick(self):
         self.frame += 1
         for c in self.cards.values():
             if c.state == "working":

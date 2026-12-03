@@ -186,18 +186,20 @@ you: staff results are folded (click ▶ to open them) and their code is saved t
 
 HOW TO
   Ask anything            Type it and press Enter. /mode quick|team|auto picks how (now: {office.mode}).
-  Ask one AI directly     @claude, @gemini, @gpt or @fm, then your message.
+  Ask one AI directly     @claude, @gemini, @gpt, @ollama or @fm, then your message.
   Attach a file           Drag it into the prompt, or type @path/to/file (PDF, Word, text, images).
   Change the manager      Drag a staff name (the ⠿ handle) onto the MANAGER SEAT box,
                           or type /manager gemini. The AI OFFICE title takes its color:
-                          claude orange · gemini blue · gpt white. fm can't manage.
+                          claude orange · gemini blue · gpt white · ollama lavender.
+                          fm can't manage. A local manager (ollama) may see private notes.
   Pick a model            Use the dropdown left of each name. Choices are saved.
   Work on code            /cd ~/your/project, then /write on: agents edit their own copy (a git
                           worktree), tests run on every change, and you /diff, /apply or /reject.
                           /race <task> has every agent try; /review checks your changes.
   Earlier conversations   /sessions lists them, /resume N picks one up again.
   Copy an answer          /copy (or Ctrl+Y). Selecting text with the mouse needs Option-drag.
-  Keep notes private      Private notes only go to fm on its on-device "system" model. See /privacy.
+  Keep notes private      Private notes only go to local seats: fm ("system") and ollama (not
+                          its -cloud models). Cloud calls that quote them are blocked. /privacy.
   Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.
   Keys                    ↑↓ earlier prompts · Ctrl+G write a long prompt in your editor ·
                           Esc stop · Ctrl+Y copy answer · Ctrl+E save minutes & quit ·
@@ -600,6 +602,7 @@ FIXES = {
     "agy": "curl -fsSL https://antigravity.google/cli/install.sh | bash   then run `agy` once to sign in",
     "codex": "brew install --cask codex   then `codex login`",
     "fm": "needs macOS 27 with Apple Intelligence on; then `sudo fm license`",
+    "ollama": "brew install --cask ollama   then `ollama pull gemma4`",
 }
 
 
@@ -626,6 +629,13 @@ async def _check_login(name: str) -> tuple[bool, str]:
     if name == "gemini":
         q = await a.quota()
         return bool(q), (q or "not signed in: run `agy` and sign in")
+    if name == "ollama":
+        names = await a.list_models()
+        if not names:
+            v = await a.version()
+            return False, ("running, but no models: `ollama pull gemma4`" if "not running" not in v
+                           else "not running: open the Ollama app")
+        return True, f"running · {len(names)} models · default {await a.resolve_model()}"
     if name == "fm":
         if not shutil.which(a.binary):
             return a.available, "using bin/fm-ask (Apple's fm CLI not found)"

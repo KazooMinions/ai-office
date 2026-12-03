@@ -193,6 +193,7 @@ class Office:
         self.mode = self.state.get("mode") or config.MODE
         self.busy = False        # True while a request, @mention or model-calling command runs
         self.request_id = None   # messages.id of the latest request, for /tasks
+        self.request_private = False   # the current request quotes private notes (local manager only)
         self.write = False       # write mode: workers edit files in git worktrees
         self.bench: project.Bench | None = None
         self.suggested = None    # the change the manager suggested applying
@@ -206,7 +207,14 @@ class Office:
         for name, model in self.state["models"].items():
             if name in AGENTS:
                 AGENTS[name].model = model or None
-        AGENTS["fm"].sync_tier()                 # pcc leaves the Mac: cloud tier
+        self._sync_tiers()
+
+    @staticmethod
+    def _sync_tiers():
+        """fm on pcc and Ollama cloud models leave the Mac: they count as cloud."""
+        for a in AGENTS.values():
+            if hasattr(a, "sync_tier"):
+                a.sync_tier()
 
     async def call(self, who: str, purpose: str, agent, *args, **kw):
         """Every CLI call goes through here so /usage can meter it."""
@@ -258,10 +266,11 @@ class Office:
 
     def set_model(self, name: str, model: str | None):
         AGENTS[name].model = model or None
-        if name == "fm":
-            AGENTS["fm"].sync_tier()
+        self._sync_tiers()
         if name == self.manager_name:
             self.manager.model = model or None
+            if hasattr(self.manager, "sync_tier"):
+                self.manager.sync_tier()
         self.state["models"][name] = model or None
         st.save(self.state)
         self.out.refresh()
@@ -294,7 +303,7 @@ class Office:
                 AGENTS[name].model = model or None
                 if name == self.manager_name:
                     self.manager.model = model or None
-        AGENTS["fm"].sync_tier()
+        self._sync_tiers()
         if s.get("manager") in self.roster and AGENTS[s["manager"]].can_manage \
                 and s["manager"] != self.manager_name:
             self.manager_name = s["manager"]         # for this project only: not saved
@@ -393,10 +402,10 @@ class Office:
                                        f"change and sends failures back to the worker)." if self.test_cmd
                                        else "\nNo test command is set."))
         if self.manager.persistent:
-            new = render(self.room.since(self.seen))
+            new = render(self.room.since(self.seen), show_private=self.manager.tier == "local")
             head = manager_intro(self.roster) + "\n\n" if self.manager.session_id is None else ""
         else:                                  # stateless CLI: resend the room every turn
-            new = render(self.room.since(0), 40_000)
+            new = render(self.room.since(0), 40_000, show_private=self.manager.tier == "local")
             head = manager_intro(self.roster) + "\n\n"
         self.seen = self.room.last_id()
         text = (f"{head}" + "".join(e + "\n\n" for e in extra) + f"## New in the room\n{new}\n\n"
@@ -479,7 +488,7 @@ class Office:
         try:
             out, ch = await self.work(name, "task", task, "\n\n".join(ctx), write)
             body = out + self._change_note(ch)
-            mid = self.room.post(name, "result", body, rnd)
+            mid = self.room.post(name, "result", body, rnd, private=self.request_private)
             if ch and ch.diff:
                 cap = ch.diff if len(ch.diff) <= 15_000 else ch.diff[:15_000] + "\n…(diff cut)"
                 self.room.post(name, "diff", cap, rnd)
@@ -522,27 +531,36 @@ class Office:
                     "/apply <agent> or /reject first.")
         return None
 
+    def _for_agent(self, name: str, att: Attached) -> str:
+        """The prompt as this agent should get it: agents without file tools get attachment text."""
+        a = AGENTS[name]
+        if a.has_tools:
+            return att.prompt
+        return att.inline if name == "fm" else att.full
+
     def _set_attachment_dirs(self, att: Attached | None):
         for a in AGENTS.values():
             a.add_dirs = list(att.dirs) if att else []
 
     async def handle(self, prompt: str, att: Attached | None = None):
-        att = att or Attached(prompt, prompt)
+        att = att or Attached(prompt, prompt, prompt)
         hits = self.is_private(att.prompt) | (att.private if self.privacy.enabled else set())
         if hits and AGENTS[self.manager_name].tier == "cloud":
             self.room.post("you", "prompt", att.inline, private=True)
             self.out.show("system", f"That request contains text from {', '.join(sorted(hits))} (private), "
-                          f"so the cloud manager can't see it. Ask @fm (on-device) instead, or "
-                          f"/privacy off for this session.", "error")
+                          f"so the cloud manager can't see it. Ask @ollama or @fm (on this Mac), drag "
+                          f"ollama into the manager seat, or /privacy off for this session.", "error")
             return
+        self.request_private = bool(hits)
         if self.write and (err := self._write_blocked()):
             self.out.show("system", err, "error")
             return
         self._set_attachment_dirs(att)
+        text = self._for_agent(self.manager_name, att)
         if self.route(prompt, att) == "quick":
-            return await self.quick(att.prompt)
+            return await self.quick(text)
         self.prompts += 1
-        self.request_id = self.room.post("you", "prompt", att.prompt)
+        self.request_id = self.room.post("you", "prompt", text, private=self.request_private)
         latest: dict[str, str] = {}
         instruction = "Plan the user's latest request."
         for rnd in range(1, self.max_rounds + 2):
@@ -568,7 +586,7 @@ class Office:
                 instruction = "None of those workers are available. Re-plan with the roster, or finish."
                 continue
             self.out.status("working: " + ", ".join(tasks))
-            await asyncio.gather(*(self.run_worker(k, v, att.prompt, rnd, latest,
+            await asyncio.gather(*(self.run_worker(k, v, self._for_agent(k, att), rnd, latest,
                                                    write=self.write and AGENTS[k].can_write)
                                    for k, v in tasks.items()))
             last = rnd >= self.max_rounds
@@ -577,7 +595,7 @@ class Office:
                             else "Run another round only if it clearly adds something; otherwise finish."))
 
     def _finish(self, final: str, apply: str | None = None):
-        self.room.post("manager", "final", final)
+        self.room.post("manager", "final", final, private=self.request_private)
         shown, _ = self.extract_outputs(self.manager_name, final)
         if self.bench and self.bench.pending:
             self.suggested = apply if apply in self.bench.pending else None
@@ -592,23 +610,23 @@ class Office:
         """One model answers: the agent in the manager seat, without planning or delegating."""
         name = self.manager_name
         self.prompts += 1
-        self.request_id = self.room.post("you", "prompt", prompt)
+        self.request_id = self.room.post("you", "prompt", prompt, private=self.request_private)
         ctx = self.project_context() + "\n\nRecent conversation:\n" + render(
-            self.room.since(0), config.TRANSCRIPT_CHARS)
+            self.room.since(0), config.TRANSCRIPT_CHARS, show_private=AGENTS[name].tier == "local")
         self.out.status(f"{name} answering")
         self.out.agent("manager", "working", "quick answer")
         try:
             out = await self.call("manager", "quick", AGENTS[name], prompt, ctx, progress=self._progress("manager"))
         finally:
             self.out.agent("manager", "idle")
-        self.room.post("manager", "final", out)
+        self.room.post("manager", "final", out, private=self.request_private)
         shown, _ = self.extract_outputs(name, out)
         self.out.show("manager", shown, "quick")
 
     async def direct(self, name: str, msg: str, att: Attached | None = None):
-        att = att or Attached(msg, msg)
+        att = att or Attached(msg, msg, msg)
         local = AGENTS[name].tier == "local"
-        text = att.inline if local else att.prompt
+        text = self._for_agent(name, att)
         hits = self.is_private(text) | (att.private if self.privacy.enabled else set())
         if hits and not local:
             self.privacy.blocked += 1
@@ -661,6 +679,7 @@ class Office:
         if self.is_private(prompt):
             return self.out.show("system", "That contains private-note text; a race uses cloud agents.", "error")
         self.prompts += 1
+        self.request_private = False
         self.request_id = self.room.post("you", "prompt", f"/race {prompt}")
         self.out.show("system", f"Race: {', '.join(names)} each solve it in their own copy"
                       + (f"; `{self.test_cmd}` decides." if self.test_cmd else "; no test command, so the "

@@ -155,6 +155,7 @@ class Agent:
     model: str | None = None
     can_manage: bool = True
     can_write: bool = True         # can edit files in write mode
+    has_tools: bool = True         # can open files itself (else attachments are given as text)
     persistent: bool = False       # set by for_manager() when the CLI can resume a session
     session_id: str | None = None
     add_dirs: list = field(default_factory=list)   # extra folders it may read (attachments)
@@ -414,6 +415,7 @@ class AppleFMAgent(Agent):
     tier: str = "local"
     can_manage: bool = False
     can_write: bool = False
+    has_tools: bool = False
     fallback: str = str(config.ROOT / "bin" / "fm-ask")
 
     @property
@@ -453,12 +455,139 @@ class AppleFMAgent(Agent):
         return Result.of(data.get("response") or "")
 
 
+async def _http_stream(hostport: str, path: str, body: dict | None, timeout: int, on_line=None) -> str:
+    """POST (or GET when body is None) to a local HTTP server; each response line goes to on_line.
+    HTTP/1.0 so the server streams plain lines and closes. Cancelling closes the socket, which
+    makes Ollama stop generating."""
+    host, _, port = hostport.partition(":")
+
+    async def go():
+        try:
+            reader, writer = await asyncio.open_connection(host, int(port or 80), limit=64 * 1024 * 1024)
+        except OSError:
+            raise AgentError("ollama: not running. Open the Ollama app (or run `ollama serve`).")
+        try:
+            data = json.dumps(body).encode() if body is not None else b""
+            head = (f"{'POST' if body is not None else 'GET'} {path} HTTP/1.0\r\nHost: {hostport}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n")
+            writer.write(head.encode() + data)
+            await writer.drain()
+            status = (await reader.readline()).decode(errors="replace")
+            while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+                pass                                   # skip headers
+            chunks = []
+            while line := await reader.readline():
+                text = line.decode(errors="replace")
+                chunks.append(text)
+                if on_line and text.strip():
+                    on_line(text)
+            out = "".join(chunks)
+            if " 200 " not in status:
+                try:
+                    msg = json.loads(out).get("error", out)
+                except (json.JSONDecodeError, AttributeError):
+                    msg = out
+                raise AgentError(f"ollama: {str(msg).strip()[:300]}")
+            return out
+        finally:
+            writer.close()
+    try:
+        return await asyncio.wait_for(go(), timeout)
+    except asyncio.TimeoutError:
+        raise AgentError(f"ollama timed out after {timeout}s")
+
+
+@dataclass
+class OllamaAgent(Agent):
+    """Local open models through Ollama's own server (localhost:11434): Gemma, Llama, Qwen…
+
+    Runs on this Mac, so it's a local seat that may see private notes, and unlike fm it has a
+    real context window (config.OLLAMA_NUM_CTX), so it can sit in the manager seat. Ollama's
+    cloud models (names with "cloud") leave the Mac, so picking one makes the seat cloud tier.
+    Stateless as manager: the office resends the room each turn. No file tools."""
+    tier: str = "local"
+    can_write: bool = False
+    has_tools: bool = False
+    _default: str | None = None
+
+    def sync_tier(self):
+        self.tier = "cloud" if "cloud" in (self.model or self._default or "") else "local"
+
+    async def version(self):
+        try:
+            out = await _http_stream(config.OLLAMA_URL, "/api/version", None, 5)
+            return "Ollama " + json.loads(out).get("version", "?")
+        except (AgentError, ValueError):
+            return "Ollama (not running)"
+
+    async def list_models(self):
+        try:
+            out = await _http_stream(config.OLLAMA_URL, "/api/tags", None, 10)
+        except AgentError:
+            return []
+        models = json.loads(out).get("models") or []
+        chat = [m["name"] for m in models if "embedding" not in (m.get("capabilities") or [])
+                and "embed" not in m["name"]]
+        return sorted(chat, key=lambda n: (not n.startswith("gemma"), n))
+
+    async def resolve_model(self) -> str:
+        if self.model:
+            return self.model
+        if not self._default:
+            names = await self.list_models()
+            if not names:
+                raise AgentError("ollama: no models installed. Try `ollama pull gemma4`.")
+            self._default = config.OLLAMA_MODEL or names[0]
+            self.sync_tier()
+        return self._default
+
+    def for_manager(self):
+        m = super().for_manager()
+        m.name = "manager"
+        return m
+
+    async def ask(self, prompt, context="", timeout=config.WORKER_TIMEOUT_S, raw=False,
+                  progress=None, cwd=None, write=False, test_cmd=None):
+        model = await self.resolve_model()
+        msgs = [] if raw else [{"role": "system", "content": config.HOUSE_RULES}]
+        text = prompt if raw else (("## Context\n" + context + "\n\n") if context else "") + "## Your task\n" + prompt
+        msgs.append({"role": "user", "content": text})
+        body = {"model": model, "messages": msgs, "stream": True,
+                "options": {"num_ctx": config.OLLAMA_NUM_CTX}}
+        parts, stats, thought = [], {}, [0]
+        _say(progress, f"loading {model}")
+
+        def on_line(line):
+            ev = json.loads(line)
+            msg = ev.get("message") or {}
+            if msg.get("thinking") and not parts:
+                thought[0] += 1
+                if thought[0] % 40 == 1:
+                    _say(progress, f"thinking · {thought[0]} tokens")
+            if msg.get("content"):
+                parts.append(msg["content"])
+                if len(parts) % 25 == 1:
+                    _say(progress, f"writing · {len(parts)} tokens")
+            if ev.get("error"):
+                stats["error"] = ev["error"]
+            if ev.get("done"):
+                stats.update(ev)
+        await _http_stream(config.OLLAMA_URL, "/api/chat", body, timeout, on_line)
+        if stats.get("error"):
+            raise AgentError(f"ollama: {stats['error']}")
+        answer = "".join(parts).strip()
+        if not answer:
+            raise AgentError(f"ollama: {model} returned nothing")
+        return Result.of(answer, stats.get("prompt_eval_count"), stats.get("eval_count"))
+
+
 ORANGE, BLUE, GREEN, GREY = "\033[38;5;173m", "\033[38;5;75m", "\033[38;5;114m", "\033[38;5;250m"
 
 AGENTS: dict[str, Agent] = {
     "claude": ClaudeAgent("claude", "claude", ORANGE),
     "gemini": GeminiAgent("gemini", "agy", BLUE),
     "gpt": CodexAgent("gpt", "codex", GREEN),
+    "ollama": OllamaAgent("ollama", "ollama", "\033[38;5;183m"),
     "fm": AppleFMAgent("fm", "fm", GREY),
 }
 

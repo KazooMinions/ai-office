@@ -82,6 +82,12 @@ adapters.ClaudeAgent.ask = fake_manager
 adapters.GeminiAgent.ask = fake_worker
 adapters.CodexAgent.ask = fake_worker
 adapters.AppleFMAgent.ask = fake_worker
+adapters.OllamaAgent.ask = fake_worker
+adapters.OllamaAgent.list_models = lambda self: _models(["gemma4:latest", "gpt-oss:120b-cloud"])
+
+
+async def _models(names):
+    return names
 adapters.GeminiAgent.quota = fake_quota
 import commands  # noqa: E402
 commands._check_login = fake_login
@@ -250,6 +256,28 @@ async def test_flow():
     # /doctor
     await run("/doctor")
     assert cap.last()[1] == "/doctor" and "python" in cap.last()[2] and "fake" in cap.last()[2], cap.last()[2]
+
+    # ollama: a local seat that may see private notes, can manage, and goes cloud on -cloud models
+    secret = "The test rocket launch code is alpha bravo charlie delta echo foxtrot."
+    assert adapters.AGENTS["ollama"].tier == "local" and adapters.AGENTS["ollama"].can_manage
+    await run(f"@ollama summarize: {secret}")
+    assert cap.last()[0] == "ollama" and "ollama result" in cap.last()[2], cap.last()
+    await run("/manager ollama")
+    assert o.manager_name == "ollama" and not o.manager.persistent
+    await run(f"/mode team")
+    STEP["n"] = 0
+    await run(f"remember this for me: {secret}")
+    final = [r for r in o.room.since(0) if r["speaker"] == "manager" and r["kind"] == "final"][-1]
+    assert final["private"], "a local manager's answer to a private request stays private"
+    assert "blocked by privacy" not in cap.last()[2], cap.last()
+    await run("/model ollama gpt-oss:120b-cloud")
+    assert adapters.AGENTS["ollama"].tier == "cloud" and o.manager.tier == "cloud"
+    await run(f"@ollama summarize: {secret}")
+    assert "blocked by privacy" in cap.last()[2], cap.last()
+    await run("/model ollama default")
+    assert adapters.AGENTS["ollama"].tier == "local"
+    await run("/manager claude")
+    await run("/mode auto")
 
     sid = o.room.session_id
     assert await run("/end") == "quit"
