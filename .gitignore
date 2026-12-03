@@ -1,0 +1,17 @@
+# local state: transcripts, usage, personal paths
+office.db
+office.db-*
+config_local.py
+*.sqlite
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# misc
+.DS_Store
+*.svg
+*.png
+.env
+.env.*

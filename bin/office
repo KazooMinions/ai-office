@@ -1,0 +1,7 @@
+#!/bin/zsh
+# AI Office dashboard. `office --plain` runs the plain terminal version instead.
+OFFICE_DIR="$HOME/Documents/ai-office"
+if [[ "$1" == "--plain" ]]; then
+  exec "$OFFICE_DIR/.venv/bin/python" "$OFFICE_DIR/office.py"
+fi
+exec "$OFFICE_DIR/.venv/bin/python" "$OFFICE_DIR/tui.py"

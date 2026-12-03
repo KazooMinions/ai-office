@@ -1,0 +1,158 @@
+"""Offline tests: fake agents, temp database and vault. No CLI is called.
+
+    .venv/bin/python tests/test_office.py
+"""
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import config  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix="ai-office-test-"))
+config.DB_PATH = TMP / "test.db"
+config.VAULT_DIR = TMP / "vault" / "AI Office"
+
+import adapters  # noqa: E402
+from adapters import Result  # noqa: E402
+from commands import dispatch, is_long, parse  # noqa: E402
+from office import Office  # noqa: E402
+
+# ---------- fakes ----------
+STEP = {"n": 0}
+
+
+async def fake_manager(self, text, context="", timeout=0, raw=False):
+    await asyncio.sleep(0.01)
+    self.session_id = "fake-session"
+    if "Write the meeting minutes" in text:
+        return Result.of("## Summary\nTest session.\n## Next steps\n- none", 500, 40, 0.01)
+    STEP["n"] += 1
+    if STEP["n"] % 2 == 1:
+        return Result.of(json.dumps({"done": False, "note": "Split it.", "tasks": {
+            "gemini": "Summarize the reading.", "gpt": "Check the arithmetic."}}), 900, 60, 0.02)
+    return Result.of(json.dumps({"done": True, "final": "**Answer:** 42"}), 1200, 30, 0.02)
+
+
+async def fake_worker(self, prompt, context="", timeout=0):
+    await asyncio.sleep(0.05 if self.name != "gpt" else 0.3)
+    return Result.of(f"{self.name} result", 2000, 100)
+
+
+adapters.ClaudeAgent.ask = fake_manager
+adapters.GeminiAgent.ask = fake_worker
+adapters.CodexAgent.ask = fake_worker
+for a in adapters.AGENTS.values():
+    type(a).available = property(lambda s: True)
+
+
+class Capture:
+    def __init__(self):
+        self.msgs = []
+
+    def show(self, speaker, text, kind=""):
+        self.msgs.append((speaker, kind, str(text)))
+
+    def status(self, text): pass
+    def agent(self, name, state, detail=""): pass
+    def clear(self): self.msgs.append(("system", "cleared", ""))
+
+    def last(self):
+        return self.msgs[-1] if self.msgs else ("", "", "")
+
+
+# ---------- tests ----------
+def test_parse():
+    assert parse("/usage today") == ("cmd", "usage", ["today"])
+    assert parse("quit") == ("cmd", "quit", [])
+    assert parse("QUIT") == ("cmd", "quit", [])
+    assert parse("quit smoking tips") == ("prompt", "", ["quit smoking tips"])
+    assert parse("@gemini read this") == ("mention", "gemini", ["read this"])
+    assert parse("/") == ("cmd", "help", [])
+    assert parse('/brief "unbalanced')[0] == "cmd"
+    assert parse("plan my week") == ("prompt", "", ["plan my week"])
+    assert is_long("hello") and is_long("/ping") and not is_long("/usage")
+
+
+async def test_flow():
+    cap = Capture()
+    o = Office(cap)
+    run = lambda line: dispatch(o, line)
+
+    await run("/usgae")
+    assert cap.last()[1] == "error" and "/usage" in cap.last()[2], cap.last()
+
+    await run("@nobody hi")
+    assert "No agent" in cap.last()[2]
+
+    await run("/rounds 99")
+    assert cap.last()[1] == "error"
+    await run("/rounds 2")
+    assert o.max_rounds == 2
+
+    # a request runs; meanwhile free commands work and model calls are refused
+    job = asyncio.create_task(run("What is six times seven?"))
+    await asyncio.sleep(0.1)
+    assert o.busy
+    await run("/usage")
+    assert cap.last()[1] == "/usage"
+    await run("another request")
+    assert "Still working" in cap.last()[2]
+    await run("/minutes")
+    assert "busy" in cap.last()[2]
+    await run("/rounds 3")
+    assert "busy" in cap.last()[2]
+    await job
+    assert not o.busy
+    assert any(k == "final" and "42" in t for _, k, t in cap.msgs)
+
+    await run("/tasks")
+    out = cap.last()[2]
+    assert "gemini" in out and "gpt" in out and "done" in out, out
+
+    await run("/usage")
+    out = cap.last()[2]
+    assert "manager" in out and "gemini" in out and "$" in out, out
+
+    await run("/brief")
+    assert "six times seven" in cap.last()[2]
+    await run("/brief save")
+    assert (config.VAULT_DIR / "Briefing.md").exists()
+
+    await run("/help usage")
+    assert "/usage [session|today|all]" in cap.last()[2]
+    await run("/clear")
+    assert cap.last()[1] == "cleared"
+
+    assert await run("/end") == "quit"
+    assert list(config.VAULT_DIR.glob("*AI Office minutes.md"))
+    assert await dispatch(Office(Capture()), "quit") == "quit"
+
+
+async def test_tui():
+    import tui
+    app = tui.OfficeApp()
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.pause(0.2)
+        await pilot.press(*"/help", "enter")
+        await pilot.pause(0.3)
+        await pilot.press(*"hello office", "enter")
+        await pilot.pause(1.5)
+        await pilot.press(*"/usage", "enter")
+        await pilot.pause(0.3)
+        feed = app.query_one("#feed")
+        assert len(feed.children) >= 6, len(feed.children)
+        if len(sys.argv) > 1:
+            app.save_screenshot(sys.argv[1])
+        await pilot.press("ctrl+q")
+
+
+if __name__ == "__main__":
+    test_parse()
+    asyncio.run(test_flow())
+    asyncio.run(test_tui())
+    print(f"all tests passed  (temp files in {TMP})")
