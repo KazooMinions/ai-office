@@ -5,6 +5,7 @@ Middle: the feed. Only the manager writes to you; worker results are folded.
 Right:  environment, context, connectors, outputs.
 """
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,7 +29,7 @@ from textual.widgets.option_list import Option
 import attach
 import config
 import disco
-from adapters import AGENTS
+from adapters import AGENTS, LIMITS
 from commands import REGISTRY, dispatch, is_long
 from office import Office, load_minutes
 
@@ -40,22 +41,10 @@ HUE = {"manager": "#d97757", "claude": "#e8a47c", "gemini": "#5fafff", "gpt": "#
 # The AI OFFICE title takes the manager's color.
 TITLE_HUE = {"claude": "#d97757", "gemini": "#5fafff", "gpt": "#ffffff", "fm": "#2ec4b6",
              "ollama": "#c3a6ff"}
-ROLE = {"claude": "reasoning · critique", "gemini": "long context · research",
-        "gpt": "code · math · 2nd opinion", "fm": "on-device · private notes",
-        "ollama": "local open model · private"}
-
 
 def hue(name: str) -> str:
     """Dashboard color for an agent: built-ins from HUE, added staff carry their own."""
     return HUE.get(name) or (AGENTS[name].hue if name in AGENTS else "#b0b0b0")
-
-
-def role(name: str) -> str:
-    if name in ROLE:
-        return ROLE[name]
-    a = AGENTS.get(name)
-    s = (a.strengths if a else "") or (a.model if a else "") or "added staff"
-    return s if len(s) <= 30 else s[:29] + "…"
 
 
 def bar(frac: float, width: int = 16) -> str:
@@ -123,7 +112,7 @@ class AgentCard(Vertical):
         icon = {"idle": ("●", "#5a5a5a"), "working": (SPIN[self.frame % len(SPIN)], hue(self.agent)),
                 "done": ("✓", "#87d787"), "error": ("✗", "#ff5f5f"),
                 "offline": ("○", "#444444")}[self.state]
-        text = {"offline": "not installed", "idle": role(self.agent)}.get(self.state, self.detail or self.state)
+        text = {"offline": "not installed"}.get(self.state, self.detail or self.state)
         text = " ".join(text.split())
         if self.state == "working":
             text = f"{time.time() - self.since:.0f}s · {text}"
@@ -278,7 +267,10 @@ class OfficeApp(App):
     Screen { background: #121212; }
     #top { height: 4; padding: 0 1; background: #1a1a1a; border-bottom: solid #2a2a2a; }
     #banner { width: 34; color: #d97757; text-style: bold; padding-top: 1; }
-    #info { width: 1fr; content-align: right middle; color: #8a8a8a; padding-top: 1; }
+    #statuscol { width: 1fr; padding: 1 2 0 2; }
+    #busy, #info { height: 1; color: #8a8a8a; }
+    #top #ctx { width: 34; padding: 1 1 0 2; border-left: solid #2a2a2a; }
+    #limits { width: 38; padding: 1 1 0 2; border-left: solid #2a2a2a; }
     #side { width: 42; padding: 1 1; border-right: solid #2a2a2a; }
     #seat { height: 5; padding: 0 1; margin-bottom: 1; background: #1c1714; border: round #3a2a22; }
     #seat.hot { border: round #d97757; background: #2a1d16; }
@@ -297,7 +289,6 @@ class OfficeApp(App):
            border-top: none; border-right: none; border-bottom: none; }
     .msg.you { background: #1f1f1f; }
     .fold { padding: 0; }
-    #busy { height: 1; padding: 0 2; color: #8a8a8a; }
     #prompt { margin: 0 1; border: tall #3a3a3a; background: #161616; }
     #cmds { display: none; max-height: 14; margin: 0 1; background: #1a1a1a; border: round #3a3a3a; }
     #cmds.open { display: block; }
@@ -332,11 +323,16 @@ class OfficeApp(App):
         self.draft = ""
         self.run_started = 0.0
         self.pasted: dict[str, Path] = {}     # "[image 1]" → the file it stands for
+        self.gemini_quota = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
             yield Static(BANNER, id="banner")
-            yield Static(id="info")
+            with Vertical(id="statuscol"):
+                yield Static(id="busy")
+                yield Static(id="info")
+            yield Static(id="ctx")
+            yield Static(id="limits")
         with Horizontal():
             with VerticalScroll(id="side"):
                 yield Seat(id="seat")
@@ -349,12 +345,10 @@ class OfficeApp(App):
             with Vertical():
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
-                yield Static(id="busy")
                 yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @ollama @fm to ask one · "
                                         "drag a file in or Ctrl+V a picture · ↑ history · Ctrl+G editor", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
-                yield Static(id="ctx")
                 yield Static(id="conn")
                 yield Label("OUTPUTS", classes="heading")
                 yield ListView(id="outs")
@@ -379,6 +373,8 @@ class OfficeApp(App):
         for r in reversed(self.office.room.outputs()):
             self.add_output(r["path"], r["agent"], r["lines"])
         self.load_models()
+        self.refresh_quota()
+        self.set_interval(300, self.refresh_quota)
         self.update_panel()
         self.paint_title()
         self.tick()
@@ -390,6 +386,8 @@ class OfficeApp(App):
 
     def on_resize(self, event):
         self.query_one("#panel").display = event.size.width >= 150
+        self.query_one("#limits").display = event.size.width >= 140
+        self.query_one("#ctx").display = event.size.width >= 110
 
     @work
     async def load_models(self):
@@ -455,8 +453,8 @@ class OfficeApp(App):
             self.query_one(Seat).refresh()
         el = int(time.time() - self.started)
         self.query_one("#info", Static).update(Text.assemble(
-            (datetime.now().strftime("%a %d %b  %H:%M:%S"), "#b0b0b0"), "\n",
-            (f"session #{self.office.room.session_id} · open {el // 60}m{el % 60:02d}s", "#6c6c6c")))
+            (datetime.now().strftime("%a %d %b  %H:%M"), "#8a8a8a"),
+            (f"   session #{self.office.room.session_id} · open {el // 60}m{el % 60:02d}s", "#5a5a5a")))
         if self.frame % 10 == 1:
             self.update_panel()
         busy = self.query_one("#busy", Static)
@@ -474,7 +472,10 @@ class OfficeApp(App):
             t.append("esc to stop", style="#5a5a5a")
             busy.update(t)
         else:
-            busy.update("")
+            o = self.office
+            busy.update(Text.assemble(("● ", "#87d787"), ("ready", "#b0b0b0"),
+                                      (f"   {o.mode} mode · manager {o.manager_name}", "#6c6c6c"),
+                                      (" · write ON" if o.write else "", "bold #e8a47c")))
 
     def update_panel(self):
         o = self.office
@@ -506,11 +507,10 @@ class OfficeApp(App):
         calls = sum(r["calls"] for r in use)
         tokens = sum((r["tin"] or 0) + (r["tout"] or 0) for r in use)
         self.query_one("#ctx", Static).update(Text.assemble(
-            ("CONTEXT", "bold #6c6c6c"), (f"  {frac:.0%}\n", "#b0b0b0"),
-            (f"  {bar(frac)}\n", "#7c6cf0" if frac < 0.8 else "#ff8787"),
-            (f"  ≈{used / 1000:.1f}k of {window // 1000}k (manager)\n", "#6c6c6c"),
-            (f"  {o.prompts} requests · {calls} calls · {tokens / 1000:.1f}k tok\n", "#6c6c6c"),
-            (f"  round cap {o.max_rounds}", "#6c6c6c")))
+            ("CONTEXT ", "bold #6c6c6c"), (f"{frac:>3.0%} ", "#b0b0b0"),
+            (bar(frac, 14), "#7c6cf0" if frac < 0.8 else "#ff8787"), "\n",
+            (f"{used / 1000:.1f}k/{window // 1000}k · {calls} calls · {tokens / 1000:.1f}k tok", "#6c6c6c")))
+        self.update_limits()
         errs = {r["agent"] for r in o.room.db.execute(
             "SELECT agent FROM calls WHERE session_id=? AND id IN (SELECT MAX(id) FROM calls "
             "WHERE session_id=? GROUP BY agent) AND ok=0", (o.room.session_id, o.room.session_id))}
@@ -523,6 +523,36 @@ class OfficeApp(App):
             t.append(f"{n:<7}", style=hue(n))
             t.append(f"{a.tier:<6}{a.binary.rsplit('/', 1)[-1]}\n", style="#6c6c6c")
         self.query_one("#conn", Static).update(t)
+
+    def update_limits(self):
+        """Subscription limits: Claude reports them while it runs; agy usage is read now and then."""
+        c = LIMITS.get("claude") or {}
+        t = Text.assemble(("LIMITS  ", "bold #6c6c6c"), ("claude ", hue("claude")))
+        if c:
+            for i, key in enumerate(k for k in ("five_hour", "seven_day") if k in c):
+                used = c[key].get("used")
+                label = {"five_hour": "5h", "seven_day": "7d"}[key]
+                if i:
+                    t.append(" · ", style="#5a5a5a")
+                t.append(f"{label} ", style="#6c6c6c")
+                t.append(f"{used:.0%}" if isinstance(used, (int, float)) else "?",
+                         style="#ff8787" if isinstance(used, (int, float)) and used >= 0.8 else "#b0b0b0")
+            t.append(" used", style="#6c6c6c")
+        else:
+            t.append("after its first call", style="#5a5a5a")
+        t.append("\n        ")
+        if "gemini" in self.office.roster:
+            t.append("gemini ", style=hue("gemini"))
+            t.append(self.gemini_quota or "checking…", style="#b0b0b0" if self.gemini_quota else "#5a5a5a")
+        self.query_one("#limits", Static).update(t)
+
+    @work(exclusive=True, group="quota")
+    async def refresh_quota(self):
+        q = await AGENTS["gemini"].quota() if "gemini" in self.office.roster else None
+        if q:     # "Weekly Limit Remaining 89% (resets 10 Dec)" → "89% left this week"
+            m = re.search(r"(\d+%)", q)
+            self.gemini_quota = f"{m.group(1)} left this week" if m and "remain" in q.lower() else q[:30]
+        self.update_limits()
 
     def add_msg(self, speaker, text, kind=""):
         feed = self.query_one("#feed", VerticalScroll)
