@@ -38,9 +38,9 @@ OLLAMA_MODEL = None         # None = prefer gemma, else the first installed chat
 OLLAMA_NUM_CTX = 32_768     # context the office asks Ollama for (more needs more memory)
 
 MAX_ROUNDS = 3             # hard cap on worker rounds per prompt
-MODE = "auto"              # auto: short questions go straight to one model, real work to the team
-                           # quick: always one model · team: always plan and delegate
-QUICK_MAX_CHARS = 280      # in auto mode, longer prompts always go to the team
+MODE = "manager"           # manager: only the manager answers (it may delegate behind the scenes)
+                           # equal: every seat answers on its own · council: opinions, a vote, then equal
+QUICK_MAX_CHARS = 280      # manager mode: longer prompts always go to the team
 FIX_ATTEMPTS = 2           # write mode: times a worker is sent back to fix failing tests
 TEST_TIMEOUT_S = 300
 TEST_SANDBOX = True        # run test commands under macOS sandbox-exec: no network,

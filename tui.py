@@ -185,6 +185,27 @@ class AddButton(Static):
         self.app.open_add_staff()
 
 
+MODE_HUE = {"manager": "#d97757", "equal": "#87d787", "council": "#c3a6ff"}
+
+
+class StatusLine(Static):
+    """The header's first line. While idle it shows the mode; click it to switch."""
+    ALLOW_SELECT = False
+
+    def on_click(self):
+        app = self.app
+        if app.busy_text or app.office.busy:
+            return
+        order = ["manager", "equal", "council"]
+        nxt = order[(order.index(app.office.mode) + 1) % 3]
+        app.office.set_mode(nxt)
+        app.notify({"manager": "Manager mode: only the manager answers you.",
+                    "equal": "Equal mode: every seat answers on its own.",
+                    "council": "Council mode: opinions, a vote, then everyone works."}[nxt], timeout=3)
+        app.query_one(Seat).refresh()
+        app.query_one("#prompt").focus()
+
+
 class Seat(Static):
     """The manager seat. Drop a staff card here."""
     ALLOW_SELECT = False
@@ -194,6 +215,14 @@ class Seat(Static):
         a = AGENTS[name]
         working = app.manager_state == "working"
         t = Text()
+        if app.office.mode != "manager" and not app.dragging:
+            t.append("MANAGER SEAT · resting\n", style="bold #6c6c6c")
+            t.append("☆ ", style="#5a5a5a")
+            t.append(name.upper(), style="bold #5a5a5a")
+            t.append(f"  {a.model or 'default'}\n", style="#4a4a4a")
+            t.append("  " + ("equal mode: nobody's in charge" if app.office.mode == "equal"
+                             else "council mode: the seats vote"), style=MODE_HUE[app.office.mode])
+            return t
         t.append("MANAGER SEAT\n", style="bold #6c6c6c")
         t.append(SPIN[app.frame % len(SPIN)] + " " if working else "★ ", style=TITLE_HUE.get(name, hue(name)))
         t.append(name.upper(), style=f"bold {hue(name)}")
@@ -389,7 +418,7 @@ class OfficeApp(App):
         with Horizontal(id="top"):
             yield Static(BANNER, id="banner")
             with Vertical(id="statuscol"):
-                yield Static(id="busy")
+                yield StatusLine(id="busy")
                 yield Static(id="info")
             yield Static(id="ctx")
             yield Static(id="limits")
@@ -406,7 +435,7 @@ class OfficeApp(App):
             with Vertical():
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
-                yield PromptInput(placeholder="Ask the office…   / for commands · @gemini @gpt @ollama @fm to ask one · "
+                yield PromptInput(placeholder="Ask the office…   / for commands · @claude @gpt … to chat with one · "
                                         "drag a file in or Ctrl+V a picture · ↑ history · Ctrl+G editor", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
@@ -534,8 +563,11 @@ class OfficeApp(App):
             busy.update(t)
         else:
             o = self.office
-            busy.update(Text.assemble(("● ", "#87d787"), ("ready", "#b0b0b0"),
-                                      (f"   {o.mode} mode · manager {o.manager_name}", "#6c6c6c"),
+            who = (f" · manager {o.manager_name}" if o.mode == "manager"
+                   else f" · {len(o.roster)} seats, no boss" if o.mode == "equal" else f" · {len(o.roster)} seats vote")
+            busy.update(Text.assemble(("● ", "#87d787"), ("ready", "#b0b0b0"), "   ",
+                                      (f" {o.mode.upper()} MODE ▾ ", f"bold {MODE_HUE[o.mode]} on #262626"),
+                                      (who, "#6c6c6c"),
                                       (" · write ON" if o.write else "", "bold #e8a47c")))
 
     def update_panel(self):

@@ -6,7 +6,7 @@ a `.office.toml`, its settings apply for the session:
     test   = "pytest -q"          # the test command (write mode runs it after every change)
     manager = "claude"            # who sits in the manager seat
     rounds = 3
-    mode   = "auto"               # auto | quick | team
+    mode   = "manager"            # manager | equal | council
     write  = true                 # start in write mode
     notes  = "Use type hints."    # extra instructions for every agent
     link   = [".venv"]            # ignored folders to symlink into worktrees (tests need them)

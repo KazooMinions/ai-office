@@ -138,6 +138,50 @@ TEAM_WORDS = re.compile(
     r"step[- ]by[- ]step|in detail|thorough)\b", re.I)
 
 
+MODES = ("manager", "equal", "council")
+
+
+def parse_mode(m: str | None) -> tuple[str, str]:
+    """-> (mode, route). The old names auto/quick/team are manager mode with a routing choice."""
+    m = (m or "").lower()
+    if m in MODES:
+        return m, "auto"
+    if m in ("auto", "quick", "team"):
+        return "manager", m
+    return "manager", "auto"
+
+
+CHAT_NOTE = """The user is talking to you directly (@{name}){others}. This is a chat: reply as yourself,
+conversationally, short unless they ask for depth. The room's earlier conversation is in the context."""
+
+EQUAL_NOTE = """EQUAL mode: there is no manager. Every seat ({names}) answers the user's request on its own,
+and the user reads every answer side by side. Give your own complete answer; don't defer to the others."""
+
+COUNCIL_OPINION = """COUNCIL mode: you sit on a council of AI models ({names}) deciding how to handle the
+user's request below. Don't do the work yet. In under 150 words, give your view of the best strategy:
+the approach, the key steps, the main risk, and anything the others are likely to miss.
+
+The request:
+{request}"""
+
+COUNCIL_VOTE = """The council's strategies for the user's request are below. You are {me}. Vote for the
+strategy most likely to give the user the best result. You may vote for: {choices}.
+Reply with exactly one line:
+VOTE: <one of those names> - <reason, under 20 words>
+
+The request:
+{request}
+
+{opinions}"""
+
+COUNCIL_WORK = """The council has decided. It chose {winner}'s strategy:
+
+{strategy}
+
+Now do the work: answer the user's request in full, following that strategy. Every seat ({names}) does
+this on its own and the user reads every answer."""
+
+
 def staff_lines(roster: list[str]) -> str:
     return "\n".join(f"- {n} (tier: {AGENTS[n].tier}): {adapters.strengths(n)}" for n in roster)
 
@@ -201,7 +245,9 @@ class Office:
         self.seen = 0            # last room message id the manager has been shown
         self.prompts = 0
         self.max_rounds = config.MAX_ROUNDS
-        self.mode = self.state.get("mode") or config.MODE
+        self.mode, self.route_pref = parse_mode(self.state.get("mode") or config.MODE)
+        if self.state.get("mode") in MODES:         # an old-style "team"/"quick" carries its own routing
+            self.route_pref = self.state.get("route", self.route_pref)
         self.busy = False        # True while a request, @mention or model-calling command runs
         self.request_id = None   # messages.id of the latest request, for /tasks
         self.request_private = False   # the current request quotes private notes (local manager only)
@@ -288,8 +334,9 @@ class Office:
         self.out.refresh()
 
     def set_mode(self, mode: str):
-        self.mode = mode
-        self.state["mode"] = mode
+        """manager | equal | council (auto/quick/team still work: manager mode, routed that way)."""
+        self.mode, self.route_pref = parse_mode(mode)
+        self.state["mode"], self.state["route"] = self.mode, self.route_pref
         st.save(self.state)
         self.out.refresh()
 
@@ -371,8 +418,8 @@ class Office:
             self.seen = 0
         if isinstance(s.get("rounds"), int) and 1 <= s["rounds"] <= 10:
             self.max_rounds = s["rounds"]
-        if s.get("mode") in ("auto", "quick", "team"):
-            self.mode = s["mode"]
+        if s.get("mode") in (*MODES, "auto", "quick", "team"):
+            self.mode, self.route_pref = parse_mode(s["mode"])
         self.write = bool(s.get("write")) and self.bench is not None
         self.told_project = None
 
@@ -578,8 +625,8 @@ class Office:
         """quick (one model answers) or team (manager plans and delegates)."""
         if self.write:
             return "team"
-        if self.mode in ("quick", "team"):
-            return self.mode
+        if self.route_pref in ("quick", "team"):
+            return self.route_pref
         if att and att.files:
             return "team"
         if len(prompt) > config.QUICK_MAX_CHARS or "\n" in prompt.strip() or TEAM_WORDS.search(prompt):
@@ -611,6 +658,8 @@ class Office:
     async def handle(self, prompt: str, att: Attached | None = None):
         att = att or Attached(prompt, prompt, prompt)
         hits = self.is_private(att.prompt) | (att.private if self.privacy.enabled else set())
+        if self.mode in ("equal", "council"):
+            return await self.together(prompt, att, hits)
         if hits and AGENTS[self.manager_name].tier == "cloud":
             self.room.post("you", "prompt", att.inline, private=True)
             self.out.show("system", f"That request contains text from {', '.join(sorted(hits))} (private), "
@@ -689,49 +738,147 @@ class Office:
         shown, _ = self.extract_outputs(name, out)
         self.out.show("manager", shown, "quick")
 
-    async def direct(self, name: str, msg: str, att: Attached | None = None):
+    async def direct(self, names, msg: str, att: Attached | None = None):
+        """@claude …, or @claude @gpt … : a direct chat with one or more seats, no manager."""
+        names = [names] if isinstance(names, str) else list(dict.fromkeys(names))
         att = att or Attached(msg, msg, msg)
-        local = AGENTS[name].tier == "local"
-        text = self._for_agent(name, att)
-        hits = self.is_private(text) | (att.private if self.privacy.enabled else set())
-        if hits and not local:
+        texts = {n: self._for_agent(n, att) for n in names}
+        hits = set().union(*(self.is_private(t) for t in texts.values())) | \
+            (att.private if self.privacy.enabled else set())
+        cloud = [n for n in names if hits and AGENTS[n].tier != "local"]
+        if cloud:
             self.privacy.blocked += 1
-            self.room.post("you", "prompt", f"@{name} {att.inline}", private=True)
             self.out.show("system", f"blocked by privacy: that contains text from {', '.join(sorted(hits))} "
-                          f"(private), so it can't go to {name} (cloud). Ask @fm instead, or /privacy off.",
-                          "error")
-            return
-        write = self.write and AGENTS[name].can_write
+                          f"(private), so it can't go to {', '.join(cloud)} (cloud). Ask @ollama or @fm "
+                          f"(on this Mac) instead, or /privacy off.", "error")
+            names = [n for n in names if n not in cloud]
+            if not names:
+                self.room.post("you", "prompt", f"@{' @'.join(cloud)} {att.inline}", private=True)
+                return
+        write = self.write and any(AGENTS[n].can_write for n in names)
         if write and (err := self._write_blocked()):
             self.out.show("system", err, "error")
             return
         self._set_attachment_dirs(att)
         private = bool(hits)
-        self.request_id = self.room.post("you", "prompt", f"@{name} {text}", private=private)
-        ctx = self.project_context() + "\n\nRoom transcript so far:\n" + render(
+        tags = " ".join(f"@{n}" for n in names)
+        self.request_id = self.room.post("you", "prompt", f"{tags} {texts[names[0]]}", private=private)
+        ctx = self._room_context(local=all(AGENTS[n].tier == "local" for n in names))
+        prompts = {}
+        for n in names:
+            others = [o for o in names if o != n]
+            note = CHAT_NOTE.format(name=n, others=f", together with {', '.join('@' + o for o in others)}"
+                                    if others else "")
+            prompts[n] = note + "\n\n" + texts[n]
+        await self._each(names, "direct", prompts, ctx, "direct", write=self.write, private=private)
+
+    def _room_context(self, local: bool = False) -> str:
+        return self.project_context() + "\n\nRoom transcript so far:\n" + render(
             self.room.since(0), config.TRANSCRIPT_CHARS, show_private=local)
-        self.out.status(f"{name} working")
-        self.out.agent(name, "working", msg)
-        t0 = time.time()
-        tid = self.room.add_task(self.request_id, 0, name, msg)
-        try:
-            out, ch = await self.work(name, "direct", text, ctx, write)
-            body = out + self._change_note(ch)
-            mid = self.room.post(name, "result", body, private=private)   # replies about private notes stay private
-            self.room.finish_task(tid, "done", mid)
-            shown, _ = self.extract_outputs(name, body)
-            if ch and ch.files:
-                shown += f"\n\n`/diff {name}` to read it, `/apply {name}` to apply it, `/reject` to drop it."
-            self.out.show(name, shown, "direct" + (f" · {ch.stat}" if ch else ""))
-            self.out.agent(name, "done", f"direct · {time.time() - t0:.0f}s")
-        except (AgentError, RuntimeError) as e:
-            mid = self.room.post(name, "error", str(e))
-            self.room.finish_task(tid, "error", mid)
-            self.out.show(name, str(e), "error")
-            self.out.agent(name, "error", str(e))
-        except asyncio.CancelledError:
-            self.room.finish_task(tid, "stopped")
-            raise
+
+    async def _each(self, names, purpose: str, prompts: dict, ctx: str, kind: str | None,
+                    write: bool = False, private: bool = False) -> dict:
+        """Run several seats side by side. Each answer is posted to the room and, when kind is
+        given, shown in full under the seat's own name. Returns {name: answer}."""
+        results = {}
+
+        async def one(n):
+            t0 = time.time()
+            tid = self.room.add_task(self.request_id, 0, n, purpose)
+            self.out.agent(n, "working", purpose)
+            try:
+                out, ch = await self.work(n, purpose, prompts[n], ctx, write and AGENTS[n].can_write)
+                body = out + self._change_note(ch)
+                mid = self.room.post(n, {"opinion": "opinion", "vote": "vote"}.get(purpose, "result"),
+                                     body, private=private)
+                self.room.finish_task(tid, "done", mid)
+                results[n] = body
+                if ch and ch.diff:
+                    cap = ch.diff if len(ch.diff) <= 15_000 else ch.diff[:15_000] + "\n…(diff cut)"
+                    self.room.post(n, "diff", cap)
+                if kind:
+                    shown, _ = self.extract_outputs(n, body)
+                    if ch and ch.files:
+                        shown += f"\n\n`/diff {n}` to read it, `/apply {n}` to apply it, `/reject` to drop it."
+                    self.out.show(n, shown, f"{kind} · {time.time() - t0:.0f}s" + (f" · {ch.stat}" if ch else ""))
+                self.out.agent(n, "done", f"{purpose} · {time.time() - t0:.0f}s")
+            except (AgentError, RuntimeError) as e:
+                mid = self.room.post(n, "error", str(e))
+                self.room.finish_task(tid, "error", mid)
+                self.out.show(n, str(e), "error")
+                self.out.agent(n, "error", str(e))
+            except asyncio.CancelledError:
+                self.room.finish_task(tid, "stopped")
+                raise
+        await asyncio.gather(*(one(n) for n in names))
+        return results
+
+    # ---- equal and council modes: no manager ----
+    async def together(self, prompt: str, att: Attached, hits: set):
+        """Equal mode: every seat answers on its own. Council mode: every seat gives its strategy,
+        they vote on the best one, then all of them do the work following it."""
+        names = [n for n in self.roster if not hits or AGENTS[n].tier == "local"]
+        if hits:
+            if not names:
+                self.room.post("you", "prompt", att.inline, private=True)
+                return self.out.show("system", f"That request quotes {', '.join(sorted(hits))} (private) and "
+                                     "no local seat (ollama, fm) is on staff, so nobody can take it.", "error")
+            self.out.show("system", f"Private request: only seats on this Mac take part ({', '.join(names)}).", "")
+        if self.write and (err := self._write_blocked()):
+            return self.out.show("system", err, "error")
+        self._set_attachment_dirs(att)
+        self.request_private = private = bool(hits)
+        self.prompts += 1
+        texts = {n: self._for_agent(n, att) for n in names}
+        self.request_id = self.room.post("you", "prompt", texts[names[0]], private=private)
+        ctx = self._room_context(local=all(AGENTS[n].tier == "local" for n in names))
+        members = ", ".join(names)
+        strategy_note = ""
+        if self.mode == "council" and len(names) > 1:
+            self.out.status(f"council: {len(names)} opinions")
+            opinions = await self._each(names, "opinion", {n: COUNCIL_OPINION.format(names=members, request=texts[n])
+                                                           for n in names}, ctx, "council · opinion",
+                                        private=private)
+            if not opinions:
+                return self.out.show("system", "Nobody on the council answered.", "error")
+            winner = await self._vote(list(opinions), opinions, texts, ctx, private)
+            strategy_note = COUNCIL_WORK.format(winner=winner, strategy=opinions[winner], names=members) + "\n\n"
+            names = list(opinions)
+        self.out.status(f"{len(names)} seats working")
+        prompts = {n: strategy_note + EQUAL_NOTE.format(names=members) + "\n\n" + texts[n] for n in names}
+        await self._each(names, "equal", prompts, ctx, "equal", write=self.write, private=private)
+        if self.bench and self.bench.pending:
+            rows = [f"  {n:<8}{ch.stat}" for n, ch in self.bench.pending.items()]
+            self.out.show("system", "**Changes waiting** (nothing in your files has changed yet):\n```\n"
+                          + "\n".join(rows) + "\n```\n`/diff <agent>` to read one, `/apply <agent>` to apply "
+                          "it, `/reject` to drop them.", "changes")
+
+    async def _vote(self, names: list, opinions: dict, texts: dict, ctx: str, private: bool) -> str:
+        """Each member votes for the best strategy (not its own). Returns the winner's name."""
+        block = "\n\n".join(f"### {n}\n{o}" for n, o in opinions.items())
+        self.out.status("council: voting")
+        votes = await self._each(names, "vote", {n: COUNCIL_VOTE.format(
+            me=n, choices=", ".join(o for o in names if o != n or len(names) == 1),
+            request=texts[n], opinions=block) for n in names}, ctx, None, private=private)
+        tally, lines = {}, []
+        for voter, text in votes.items():
+            m = re.search(r"VOTE\W*([A-Za-z][A-Za-z0-9]*)\W*(.*)", text, re.I)   # **VOTE:** @Claude — …
+            pick = m.group(1).lower() if m else None
+            if pick not in opinions or (pick == voter and len(names) > 1):
+                lines.append(f"- {voter}: no valid vote" + (" (voted for itself)" if pick == voter else ""))
+                continue
+            tally.setdefault(pick, []).append(voter)
+            reason = " ".join((m.group(2) or "").split())[:120]
+            lines.append(f"- {voter} → **{pick}**" + (f": {reason}" if reason else ""))
+        order = list(opinions)
+        winner = max(order, key=lambda n: (len(tally.get(n, [])), -order.index(n)))
+        n_votes = len(tally.get(winner, []))
+        head = (f"**Council decision: {winner}'s strategy** ({n_votes} of {len(votes)} votes)"
+                if n_votes else f"**No clear vote**, so the council goes with {winner}'s strategy")
+        text = head + "\n\n" + "\n".join(lines) + "\n\nNow everyone works on it."
+        self.room.post("system", "note", text, private=private)
+        self.out.show("system", text, "council · vote")
+        return winner
 
     # ---- write mode: compare, apply, review ----
     async def race(self, prompt: str):
@@ -928,7 +1075,7 @@ async def run_once(prompt: str, agent: str | None = None, mode: str | None = Non
     if cwd and (err := o.set_project(cwd)):
         return {"ok": False, "error": err}
     if mode:
-        o.mode = mode
+        o.mode, o.route_pref = parse_mode(mode)
     if write and (err := o.set_write(True)):
         return {"ok": False, "error": err}
     att = attach.expand(prompt, attach.find(prompt, o.project.root), o.session_dir() / "attachments", o.privacy)
@@ -942,7 +1089,7 @@ async def run_once(prompt: str, agent: str | None = None, mode: str | None = Non
             await o.handle(prompt, att)
     except AgentError as e:
         sink.msgs.append(("system", "error", str(e)))
-    answers = [m for m in sink.msgs if m[1] in ("final", "quick") or m[1].startswith("direct")]
+    answers = [m for m in sink.msgs if m[1] in ("final", "quick") or m[1].startswith(("direct", "equal"))]
     errors = [m[2] for m in sink.msgs if m[1] == "error"]
     changes = {n: {"stat": ch.stat, "files": ch.files, "tests": ch.tests, "worktree": str(ch.path),
                    "diff": str(ch.diff_file) if ch.diff_file else None}

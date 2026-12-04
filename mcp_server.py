@@ -16,6 +16,7 @@ import sys
 
 import attach
 import config
+import office as office_mod
 from adapters import AGENTS
 
 PROTOCOL = "2025-06-18"
@@ -27,8 +28,9 @@ TOOLS = [
                     "long-document reading and research. Files can be attached by writing @/abs/path.",
      "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
          "prompt": {"type": "string"},
-         "mode": {"type": "string", "enum": ["auto", "quick", "team"],
-                  "description": "quick = one model answers; team = plan and delegate; auto = decide"},
+         "mode": {"type": "string", "enum": ["manager", "equal", "council", "quick", "team"],
+                  "description": "manager = the manager answers (quick = itself, team = it delegates); "
+                                 "equal = every seat answers; council = opinions, a vote, then every seat works"},
          "cwd": {"type": "string", "description": "project folder the agents may read"}}}},
     {"name": "office_ask_agent",
      "description": "Ask one AI Office agent directly: claude, gemini (large context), gpt (code, math, "
@@ -90,12 +92,13 @@ async def call_tool(name: str, args: dict) -> tuple[str, bool]:
         o.busy = True
         try:
             if name == "office_ask":
-                old = o.mode
-                o.mode = args.get("mode") or old
+                old = (o.mode, o.route_pref)
+                if args.get("mode"):
+                    o.mode, o.route_pref = office_mod.parse_mode(args["mode"])
                 try:
                     await o.handle(prompt, att)
                 finally:
-                    o.mode = old
+                    o.mode, o.route_pref = old
             elif name == "office_ask_agent":
                 agent = args.get("agent", "")
                 if agent not in o.roster:
@@ -111,7 +114,7 @@ async def call_tool(name: str, args: dict) -> tuple[str, bool]:
         finally:
             o.busy = False
         msgs = o.out.msgs[start:]
-        answers = [t for s, k, t in msgs if k in ("final", "quick") or k.startswith(("direct", "review"))]
+        answers = [t for s, k, t in msgs if k in ("final", "quick") or k.startswith(("direct", "review", "equal", "council"))]
         errors = [t for s, k, t in msgs if k == "error"]
         text = "\n\n---\n\n".join(answers) if answers else "\n".join(errors) or "No answer."
         private_reply = any(r["private"] and r["speaker"] != "you" for r in o.room.since(first_id))

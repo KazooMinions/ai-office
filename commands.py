@@ -70,10 +70,18 @@ def parse(line: str) -> tuple[str, str, list[str]]:
         return ("cmd", parts[0].lower(), parts[1:]) if parts else ("cmd", "help", [])
     if line.lower() in BARE:
         return "cmd", BARE[line.lower()], []
-    if line.startswith("@"):
-        name, _, msg = line[1:].partition(" ")
-        if re.fullmatch(r"[A-Za-z]+", name):          # @gemini …  (but @notes/plan.md is a file)
-            return "mention", name.lower(), [msg.strip()]
+    # @claude …, @claude @gpt …, or a seat named mid-sentence ("what do you think, @gpt?")
+    lead = re.match(r"((?:@[A-Za-z][A-Za-z0-9]*\s*)+)(.*)", line, re.S)
+    if lead:
+        names = [n.lower() for n in re.findall(r"@([A-Za-z][A-Za-z0-9]*)", lead.group(1))]
+        if not all(n in AGENTS for n in names) and re.fullmatch(r"@[A-Za-z]+(\s.*)?", line, re.S):
+            return "mention", names[0], [lead.group(2).strip()]      # unknown name: dispatch says so
+        if all(n in AGENTS for n in names):
+            return "mention", ",".join(dict.fromkeys(names)), [lead.group(2).strip()]
+    inline = [n.lower() for n in re.findall(r"(?<![\w@/.])@([A-Za-z][A-Za-z0-9]*)\b(?![/.]\w)", line)
+              if n.lower() in AGENTS]
+    if inline:
+        return "mention", ",".join(dict.fromkeys(inline)), [line]
     return "prompt", "", [line]
 
 
@@ -113,16 +121,18 @@ async def dispatch(office, line: str) -> str | None:
         say("Still working on the last request. Esc stops it; commands like /usage still work.", "error")
         return None
     if kind == "mention":
-        if name not in AGENTS:
-            say(f"No agent called @{name}. Agents: " + ", ".join(f"@{n}" for n in AGENTS), "error")
-            return None
-        if name not in office.roster:
-            say(f"@{name} isn't installed. /agents shows who's available.", "error")
-            return None
+        names = name.split(",")
+        for n in names:
+            if n not in AGENTS:
+                say(f"No agent called @{n}. Agents: " + ", ".join(f"@{a}" for a in AGENTS), "error")
+                return None
+            if n not in office.roster:
+                say(f"@{n} isn't installed. /agents shows who's available.", "error")
+                return None
         if not args[0]:
-            say(f"Usage: @{name} <message>", "error")
+            say(f"Usage: @{names[0]} <message>   (or @claude @gpt <message> to ask several)", "error")
             return None
-        return await _busy(office, office.direct(name, args[0], _attach(office, args[0])))
+        return await _busy(office, office.direct(names, args[0], _attach(office, args[0])))
     return await _busy(office, office.handle(args[0], _attach(office, args[0])))
 
 
@@ -180,13 +190,18 @@ async def _help(office, args):
         return office.out.show("system", f"{cmd.usage}\n{cmd.summary}{extra}{cost}", "/help")
     width = max(len(c.usage) for c in REGISTRY.values())
     guide = f"""AI OFFICE: one room, several AIs, and you.
-You talk to the manager (now: {office.manager_name}). Short questions get a quick answer from it;
-real work gets planned, handed to the staff, reviewed, and summed up. Only the manager writes to
-you: staff results are folded (click ▶ to open them) and their code is saved to Outputs.
+Three modes (now: {office.mode}; /mode or click the mode in the header to switch):
+  manager  you talk to the manager (now: {office.manager_name}). Short questions get a quick answer;
+           real work gets planned, handed to the staff, reviewed and summed up. Only the
+           manager writes to you: staff results are folded (click ▶) and code goes to Outputs.
+  equal    no boss: every seat answers on its own, and you read every answer.
+  council  every seat posts its strategy, they vote on the best one, then all of them do the
+           work following it (equal mode).
 
 HOW TO
-  Ask anything            Type it and press Enter. /mode quick|team|auto picks how (now: {office.mode}).
-  Ask one AI directly     @claude, @gemini, @gpt, @ollama or @fm, then your message.
+  Ask anything            Type it and press Enter.
+  Chat with one AI        @claude, @gemini, @gpt, @ollama or @fm, then your message, in any mode.
+                          @claude @gpt … asks several at once; "what do you think, @gpt?" works too.
   Attach a file           Drag it into the prompt, or type @path/to/file (PDF, Word, text, images).
   Change the manager      Drag a staff name (the ⠿ handle) onto the MANAGER SEAT box,
                           or type /manager gemini. The AI OFFICE title takes its color:
@@ -527,18 +542,19 @@ async def _limit_lines() -> list[str]:
 
 # ---------------- modes, copy, sessions ----------------
 
-@command("mode", "/mode [auto|quick|team]", "How requests run: quick (one model), team, or auto-pick")
+@command("mode", "/mode [manager|equal|council]", "Who answers: the manager, every seat, or a council that votes")
 async def _mode(office, args):
     if not args:
         return office.out.show("system", f"Mode: {office.mode}\n"
-                               "  auto   short questions get a quick answer; real work goes to the team\n"
-                               "  quick  the manager's model answers everything itself (fast, cheap)\n"
-                               "  team   always plan and delegate", "/mode")
+                               "  manager  only the manager answers you (it may delegate behind the scenes)\n"
+                               "  equal    every seat answers on its own; you see all the answers\n"
+                               "  council  every seat gives its strategy, they vote, then all of them work on it\n"
+                               "@name always chats with one seat directly, in any mode.", "/mode")
     m = args[0].lower()
-    if m not in ("auto", "quick", "team"):
-        return office.out.show("system", "Usage: /mode auto|quick|team", "error")
+    if m not in ("manager", "equal", "council", "auto", "quick", "team"):
+        return office.out.show("system", "Usage: /mode manager|equal|council", "error")
     office.set_mode(m)
-    office.out.show("system", f"Mode set to {m} (saved).", "/mode")
+    office.out.show("system", f"Mode set to {office.mode} (saved).", "/mode")
 
 
 def copy_text(text: str):

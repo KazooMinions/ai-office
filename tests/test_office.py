@@ -61,6 +61,9 @@ async def fake_worker(self, prompt, context="", timeout=0, raw=False, progress=N
     if raw:                                    # sitting in the manager seat
         return await fake_manager(self, prompt, raw=True)
     LAST[self.name] = prompt + "\n" + context
+    if "VOTE:" in prompt:                      # council vote: everyone backs claude (claude backs gpt)
+        return Result.of("VOTE: gpt - tighter plan" if self.name == "claude" else
+                         "VOTE: claude - clearest plan", 300, 10)
     if progress:
         progress("$ pytest -q")
     await asyncio.sleep(0.05 if self.name != "gpt" else 0.3)
@@ -129,6 +132,11 @@ def test_parse():
     assert parse("/") == ("cmd", "help", [])
     assert parse('/brief "unbalanced')[0] == "cmd"
     assert parse("plan my week") == ("prompt", "", ["plan my week"])
+    assert parse("@claude @gpt compare these") == ("mention", "claude,gpt", ["compare these"])
+    assert parse("what do you think, @gpt?") == ("mention", "gpt", ["what do you think, @gpt?"])
+    assert parse("@notes/plan.md summarize")[0] == "prompt", "a file, not a seat"
+    assert parse("mail me at kid@gpt.com")[0] == "prompt"
+    assert parse("@nobody hi") == ("mention", "nobody", ["hi"])
     assert is_long("hello") and is_long("/ping") and not is_long("/usage")
 
 
@@ -136,8 +144,9 @@ async def test_flow():
     cap = Capture()
     o = Office(cap)
     run = lambda line: dispatch(o, line)
-    await run("/mode team")
-    assert o.mode == "team" and json.loads(config.STATE_PATH.read_text())["mode"] == "team"
+    await run("/mode team")                     # the old names still work: manager mode, always delegating
+    saved = json.loads(config.STATE_PATH.read_text())
+    assert o.mode == "manager" and o.route_pref == "team" and saved["mode"] == "manager" and saved["route"] == "team"
 
     await run("/usgae")
     assert cap.last()[1] == "error" and "/usage" in cap.last()[2], cap.last()
@@ -237,6 +246,44 @@ async def test_flow():
     assert "42" in (TMP / "clip.txt").read_text()
     await run("/copy all")
     assert "six times seven" in (TMP / "clip.txt").read_text()
+
+    # @several at once, and a seat named mid-sentence: direct chats, no manager
+    n_plans = STEP["n"]
+    start = len(cap.msgs)
+    await run("@claude @gpt hello both")
+    said = {m[0] for m in cap.msgs[start:] if m[1].startswith("direct")}
+    assert said == {"claude", "gpt"}, cap.msgs[start:]
+    assert "together with @claude" in LAST["gpt"] and "This is a chat" in LAST["gpt"]
+    start = len(cap.msgs)
+    await run("what do you think, @gemini?")
+    assert [m[0] for m in cap.msgs[start:] if m[1].startswith("direct")] == ["gemini"]
+    assert STEP["n"] == n_plans, "@mentions never go through the manager"
+
+    # equal mode: every seat answers on its own
+    await run("/mode equal")
+    assert o.mode == "equal" and json.loads(config.STATE_PATH.read_text())["mode"] == "equal"
+    start = len(cap.msgs)
+    await run("name a good book")
+    answered = [m[0] for m in cap.msgs[start:] if m[1].startswith("equal")]
+    assert sorted(answered) == sorted(o.roster), (answered, o.roster)
+    assert STEP["n"] == n_plans, "no manager in equal mode"
+
+    # council mode: every seat's opinion, a vote, then everyone works following the winner
+    await run("/mode council")
+    start = len(cap.msgs)
+    await run("how should I plan my week?")
+    shown = cap.msgs[start:]
+    opinions = [m[0] for m in shown if m[1].startswith("council · opinion")]
+    assert sorted(opinions) == sorted(o.roster), shown
+    vote = [m for m in shown if m[1] == "council · vote"]
+    assert vote and "Council decision: claude's strategy" in vote[0][2], vote
+    assert f"({len(o.roster) - 1} of {len(o.roster)} votes)" in vote[0][2], vote[0][2]
+    assert sorted(m[0] for m in shown if m[1].startswith("equal")) == sorted(o.roster)
+    assert "It chose claude's strategy" in LAST["gemini"]
+    assert [i for i, m in enumerate(shown) if m[1].startswith("council · opinion")][-1] < \
+        [i for i, m in enumerate(shown) if m[1].startswith("equal")][0], "opinions come before the work"
+    await run("/mode manager")
+
 
     # limits in /usage
     adapters.LIMITS["claude"] = {"seven_day": {"used": 0.5, "resets": 1796396400}}
@@ -558,6 +605,20 @@ async def test_tui():
         assert len(app.office.room.history()) == before, "disco never reaches the office"
         assert str(app.query_one("#banner").styles.color.hex).lower() == "#d97757", "title color comes back"
         assert app.query_one("#prompt", Input).value == ""
+        # clicking the mode in the header cycles manager → equal → council → manager
+        from tui import Seat
+        assert app.office.mode == "manager"
+        await pilot.click("#busy")
+        await pilot.pause(0.2)
+        assert app.office.mode == "equal" and "resting" in str(app.query_one(Seat).render())
+        await pilot.click("#busy")
+        await pilot.pause(0.2)
+        assert app.office.mode == "council"
+        if os.environ.get("MODE_SHOT"):
+            app.save_screenshot(os.environ["MODE_SHOT"])
+        await pilot.click("#busy")
+        await pilot.pause(0.2)
+        assert app.office.mode == "manager" and "resting" not in str(app.query_one(Seat).render())
         # drag GEMINI's name onto the manager seat
         await pilot.mouse_down("#card-gemini .grip")
         await pilot.hover("#seat")

@@ -35,7 +35,15 @@ office            # the dashboard
 office --plain    # plain terminal version
 ```
 
-Type a request. In **auto** mode (the default), short questions get a quick answer straight from the manager's model, and real work (writing, code, research, anything long) goes to the team. `/mode quick|team|auto` changes that. `@gemini …` (or `@gpt`, `@claude`, `@fm`) asks one agent directly.
+Type a request. The office has three **modes**. Switch with `/mode`, or click the mode in the header:
+
+| Mode | Who answers |
+|---|---|
+| **manager** (default) | Only the manager. Short questions get a quick answer from it; real work gets planned, delegated, reviewed and summed up, with staff results folded away. |
+| **equal** | No boss: every seat answers on its own, and you read all the answers side by side. |
+| **council** | Every seat posts its strategy, they vote on the best one (not their own), then all of them do the work following the winner, as in equal mode. You see every opinion and every vote. |
+
+**Chat with one AI** in any mode: `@claude …`, `@gpt …`, `@gemini …`. It answers you directly, conversationally, with no manager in between. `@claude @gpt …` asks several at once, and naming one mid-sentence works too ("what do you think, @gpt?").
 
 **Attach files** by dragging them into the prompt or typing `@path/to/file`. **Paste a picture** with **Ctrl+V**: a screenshot (Cmd+Ctrl+Shift+4) or a copied image shows up as `[image 1]` and goes with your message. Claude, GPT, Gemini and Ollama vision models (gemma4) see it directly; models that can't see images say so. PDFs, Word/RTF/HTML, text and images all work. Small files go into the prompt; long ones are saved as text and agents read them with their own tools, so the manager isn't sent the whole document.
 
@@ -46,7 +54,7 @@ Keys: **↑↓** earlier prompts · **Ctrl+V** paste a picture or text · **Ctrl
 | Command | Does |
 |---|---|
 | `/help [cmd]` | what the app does, how to use it, every command |
-| `/mode [auto\|quick\|team]` | how requests run (saved) |
+| `/mode [manager\|equal\|council]` | who answers (saved; also a click on the mode in the header) |
 | `/usage [session\|today\|all]` | calls, time and tokens per agent, and how much of each subscription limit is left |
 | `/copy [N\|code\|all]` | copy the last answer, the Nth, the newest file, or the whole session |
 | `/sessions`, `/resume N` | earlier conversations; pick one up again, manager memory included |
@@ -100,7 +108,7 @@ A project can carry its own settings in `.office.toml`:
 ```toml
 test = "pytest -q"
 manager = "claude"
-mode = "team"
+mode = "council"
 write = true
 notes = "Use type hints. Never touch migrations/."
 link = [".venv"]           # ignored folders to symlink into worktrees so tests can run
@@ -140,7 +148,7 @@ Agents are **cloud** (claude, gemini, gpt, fm on `pcc`, Ollama `-cloud` models) 
 ## How it works
 
 - `adapters.py`: one async wrapper per CLI with the same interface, `ask(prompt, context, progress=, cwd=, write=)`. Streams each CLI's events for live progress and for the subscription limits Claude and Antigravity report.
-- `office.py`: the manager loop (plan → parallel workers → review → final, with a hard round cap), quick answers, write mode, race, review, resume, and `office -p`.
+- `office.py`: the manager loop (plan → parallel workers → review → final, with a hard round cap), quick answers, equal and council modes, @-chats, write mode, race, review, resume, and `office -p`.
 - `project.py`: projects and `.office.toml`, git worktrees, the sandboxed test runner.
 - `attach.py`: files in prompts. `room.py`: SQLite log of messages, tasks, calls and sessions (`office.db`, never committed).
 - `commands.py`: the command registry; both front ends send every typed line to `dispatch()`.
