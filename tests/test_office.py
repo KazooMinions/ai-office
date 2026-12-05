@@ -471,6 +471,13 @@ def test_voice():
     said = voice.speakable("## Plan\nThe **answer**: see [docs](https://x.y) and `f()`.\n- one\n"
                            "```python\nprint(1)\n```\n| a | b |\n|---|---|\nDone!")
     assert said == "Plan. The answer: see docs and f(). one. The code is on screen. Done!", said
+    h = voice.hints(["00 Home", "GRE Plan", "NASA & ESA"], ["claude", "gpt"])
+    assert h[:3] == ["Jarvis", "Claude", "GPT"] and {"Home", "GRE Plan", "GRE", "NASA"} <= set(h), h
+    names = ["GRE Plan", "Books & Films", "Profile"]
+    assert voice.fix_names("open the grey plan.", names) == "open the GRE Plan."
+    assert voice.fix_names("the books and films note", names) == "the Books & Films note"
+    assert voice.fix_names("I feel sad, plan a break", names) == "I feel sad, plan a break"
+    assert voice.fix_names("open the profile", names) == "open the profile", "single words stay"
     long = voice.speakable("This is a sentence. " * 80)
     assert len(long) < 700 and long.endswith("The rest is on screen."), long
     # real transcription, only if Apple's speech model is on this Mac (/voice setup)
@@ -479,6 +486,11 @@ def test_voice():
         subprocess.run(["say", "-v", "Daniel", "-o", str(wav), "Hello office, what is a Lagrange point?"], check=True)
         heard = voice.transcribe_file(str(wav)).lower()
         assert "lagrange" in heard and "office" in heard, heard
+        wav2 = TMP / "sat.aiff"
+        subprocess.run(["say", "-v", "Daniel", "-o", str(wav2), "Jarvis, what do my notes say about the GRE plan?"],
+                       check=True)
+        heard = voice.transcribe_file(str(wav2), hints=voice.hints(["GRE Plan", "Lagrange Points"], ["claude"]))
+        assert "GRE Plan" in voice.fix_names(heard, ["GRE Plan"]), heard
     else:
         print("  (voice: speech model not installed, skipped the real transcription check)")
 
@@ -686,7 +698,8 @@ async def test_tui():
 
         class FakeListener:
             made = []
-            def __init__(self, on_event, continuous=False, locale="en-US"):
+            def __init__(self, on_event, continuous=False, locale="en-US", hints=None):
+                self.hints = hints
                 self.continuous, self._run = continuous, False
                 FakeListener.made.append(self)
             def start(self): self._run = True
@@ -702,6 +715,7 @@ async def test_tui():
         assert isinstance(app.screen, orb.JarvisScreen), "talking opens the orb"
         ptt = app.listener
         assert ptt and ptt.running and not ptt.continuous and app.voice_state == "starting"
+        assert "Lagrange Points" in ptt.hints and "Jarvis" in ptt.hints and "GPT" in ptt.hints, ptt.hints
         app.on_voice({"type": "ready"}, "ptt")
         app.on_voice({"type": "level", "v": 0.6}, "ptt")
         assert app.voice_state == "listening" and app.mic_level == 0.6

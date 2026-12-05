@@ -495,6 +495,7 @@ class OfficeApp(App):
         self.orb_showcase = False           # /vault orb: stay open until a key
         self.orb_idle_since: float | None = None
         self.menu_kind = "cmd"              # the menu above the prompt: commands, or [[ notes
+        self.note_names: list[str] = []     # for snapping misheard note names
 
     @property
     def main(self):
@@ -1148,7 +1149,8 @@ class OfficeApp(App):
             self.waker.cancel()
         self.voice_state = "starting"
         self.heard = ""
-        self.listener = voice.Listener(lambda ev: self._from_voice(ev, "ptt"), locale=self.voice_cfg["locale"])
+        self.listener = voice.Listener(lambda ev: self._from_voice(ev, "ptt"), locale=self.voice_cfg["locale"],
+                                       hints=self.voice_hints())
         self._start_listener(self.listener)
         self.open_orb()
 
@@ -1174,6 +1176,8 @@ class OfficeApp(App):
 
     def on_voice(self, ev: dict, src: str):
         t = ev.get("type")
+        if ev.get("text"):
+            ev = {**ev, "text": voice.fix_names(ev["text"], self.note_names)}
         if t == "level":
             self.mic_level = float(ev.get("v", 0))
             return
@@ -1260,8 +1264,16 @@ class OfficeApp(App):
         if self.waker and self.waker.running:
             return
         self.waker = voice.Listener(lambda ev: self._from_voice(ev, "wake"), continuous=True,
-                                    locale=self.voice_cfg["locale"])
+                                    locale=self.voice_cfg["locale"], hints=self.voice_hints())
         self._start_listener(self.waker)
+
+    def voice_hints(self) -> list[str]:
+        """Your note names and the AIs' names, so speech spells them right (on this Mac only)."""
+        try:
+            self.note_names = [n.name for n in vault.notes(self.office.privacy)]
+        except OSError:
+            self.note_names = []
+        return voice.hints(self.note_names, list(AGENTS))
 
     def cancel_listening(self):
         if self.listener:

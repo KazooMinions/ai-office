@@ -8,10 +8,12 @@ Two ways in:
   push to talk   Ctrl+T (or click the mic) and speak; it sends when you stop talking
   wake word      `/voice wake on`, then say "Jarvis, …" any time the dashboard is open
 """
+import difflib
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -61,12 +63,22 @@ def install_model(locale: str = "en-US") -> dict:
     return _last_json(r.stdout) or {"error": r.stderr.strip() or "install failed"}
 
 
-def transcribe_file(path: str, locale: str = "en-US") -> str:
+def transcribe_file(path: str, locale: str = "en-US", hints: list[str] | None = None) -> str:
     """Transcribe a recording (used by the tests)."""
     if err := build():
         raise RuntimeError(err)
-    r = subprocess.run([str(HELPER), "--file", path, "--locale", locale], capture_output=True, text=True,
-                       timeout=300)
+    args = [str(HELPER), "--file", path, "--locale", locale]
+    tmp = None
+    if hints:
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+        tmp.write("\n".join(hints))
+        tmp.close()
+        args += ["--hints", tmp.name]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    finally:
+        if tmp:
+            Path(tmp.name).unlink(missing_ok=True)
     last = _last_json(r.stdout) or {}
     if last.get("type") != "final":
         raise RuntimeError(last.get("message") or last.get("type") or r.stderr.strip() or "no transcript")
@@ -82,18 +94,71 @@ def _last_json(out: str) -> dict | None:
     return None
 
 
+SAY_AS = {"gpt": "GPT", "fm": "FM"}
+
+
+def hints(note_names: list[str], agent_names: list[str]) -> list[str]:
+    """Words the listener should expect: the wake word, the AIs' names, your vault's note names and
+    the distinctive words in them ("GRE Plan", "GRE", "Lagrange"). They stay on this Mac."""
+    out = [WAKE.capitalize()] + [SAY_AS.get(a, a.capitalize()) for a in agent_names]
+    for name in note_names:
+        clean = re.sub(r"^\d+\s+", "", name).strip()        # "00 Home" → "Home"
+        if clean:
+            out.append(clean)
+        for word in re.findall(r"[A-Za-z][A-Za-z'&-]+", clean):
+            if word.isupper() or (len(word) >= 5 and word[0].isupper()):
+                out.append(word)
+    seen, unique = set(), []
+    for h in out:
+        if h.lower() not in seen:
+            seen.add(h.lower())
+            unique.append(h)
+    return unique[:300]
+
+
+def fix_names(text: str, names: list[str], cutoff: float = 0.8) -> str:
+    """Snap near-misses onto note names of two words or more: "the grey plan" → "the GRE Plan".
+    Single words are left alone (too easy to get wrong)."""
+    words = text.split()
+    for name in sorted(names, key=len, reverse=True):
+        target = re.sub(r"^\d+\s+", "", name).replace("&", "and")
+        n = len(target.split())
+        if n < 2 or len(words) < n:
+            continue
+        want = target.lower()
+        i = 0
+        while i + n <= len(words):
+            window = words[i:i + n]
+            core = " ".join(window).strip(".,!?;:").lower().replace("&", "and")
+            proper = re.sub(r"^\d+\s+", "", name)
+            inner_pause = any(re.search(r"[.,!?;:]$", w) for w in window[:-1])
+            if not inner_pause and " ".join(window).rstrip(".,!?;:") != proper and core[:1] == want[:1] \
+                    and difflib.SequenceMatcher(None, core, want).ratio() >= cutoff:
+                tail = re.search(r"[.,!?;:]*$", window[-1]).group()
+                words[i:i + n] = (proper + tail).split()
+                i += len(name.split())
+            else:
+                i += 1
+    return " ".join(words)
+
+
 class Listener:
     """One run of bin/listen. on_event(dict) is called from a background thread for every line
     it prints, then once with {"type": "exit", "code": n} when it ends."""
 
-    def __init__(self, on_event, continuous: bool = False, locale: str = "en-US"):
-        self.on_event, self.continuous, self.locale = on_event, continuous, locale
+    def __init__(self, on_event, continuous: bool = False, locale: str = "en-US", hints: list[str] | None = None):
+        self.on_event, self.continuous, self.locale, self.hints = on_event, continuous, locale, hints or []
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> str | None:
         if err := build():
             return err
         args = [str(HELPER), "--continuous" if self.continuous else "--once", "--locale", self.locale]
+        if self.hints:
+            f = tempfile.NamedTemporaryFile("w", prefix="office-hints-", suffix=".txt", delete=False)
+            f.write("\n".join(self.hints))
+            f.close()
+            args += ["--hints", f.name]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
         threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
