@@ -496,6 +496,13 @@ class OfficeApp(App):
         self.orb_idle_since: float | None = None
         self.menu_kind = "cmd"              # the menu above the prompt: commands, or [[ notes
         self.note_names: list[str] = []     # for snapping misheard note names
+        self.follow_until = 0.0             # until then you can just talk (reply, or cut in)
+        self.voice_sent_at = 0.0
+        self.explain_turn = False           # you asked for an explanation: read a long answer
+        self.barging = False                # you started talking over it
+        self.ears_failed = False
+        self.pending_spoken = ""            # phrases heard, sent after a pause (you may go on)
+        self.send_timer = None
 
     @property
     def main(self):
@@ -643,6 +650,10 @@ class OfficeApp(App):
             (f"   session #{self.office.room.session_id} · open {el // 60}m{el % 60:02d}s", "#5a5a5a")))
         if self.frame % 10 == 1:
             self.update_panel()
+        if self.voice_turn and (self.speaker.speaking or self.office.busy):
+            self.follow_until = time.time() + voice.FOLLOW_UP
+        if self.frame % 3 == 0:
+            self.manage_ears()
         if self.voice_state != "off" or self.speaker.speaking or self.frame % 10 == 0:
             self.q("#mic", MicButton).refresh()
         busy = self.q("#busy", Static)
@@ -870,6 +881,7 @@ class OfficeApp(App):
         self.close_menu()
         event.input.value = ""
         self.voice_turn = self.voice_draft = False
+        self.office.reply_note = ""
         if disco.is_trigger(line):
             return self.party()
         if line:
@@ -1096,7 +1108,7 @@ class OfficeApp(App):
         if text:
             self.send(text)
 
-    def _running(self) -> bool:
+    def run_active(self) -> bool:
         return any(w.group == "office" and w.is_running for w in self.workers)
 
     def action_stop(self):
@@ -1106,7 +1118,7 @@ class OfficeApp(App):
             return self.cancel_listening()
         if self.speaker.speaking:
             return self.speaker.stop()
-        if self._running():
+        if self.run_active():
             self.workers.cancel_group(self, "office")
             self.office.room.post("system", "note", "stopped by the user")
             self.add_msg("system", "Stopped.", "")
@@ -1119,7 +1131,7 @@ class OfficeApp(App):
         panel.display = not panel.display
 
     def action_end(self):
-        if self._running():
+        if self.run_active():
             self.action_stop()
             self.set_timer(0.3, lambda: self.send("/end"))
         else:
@@ -1147,10 +1159,12 @@ class OfficeApp(App):
         self.wake_until = 0.0
         if self.waker:                         # one listener at a time; the wake word resumes after
             self.waker.cancel()
+            self.waker = None
         self.voice_state = "starting"
         self.heard = ""
-        self.listener = voice.Listener(lambda ev: self._from_voice(ev, "ptt"), locale=self.voice_cfg["locale"],
-                                       hints=self.voice_hints())
+        lst = voice.Listener(lambda ev: self._from_voice(ev, "ptt", lst), locale=self.voice_cfg["locale"],
+                             hints=self.voice_hints(), pause=self.voice_cfg["pause"])
+        self.listener = lst
         self._start_listener(self.listener)
         self.open_orb()
 
@@ -1168,13 +1182,15 @@ class OfficeApp(App):
             self.voice_state = "off" if not self.listener else self.voice_state
         self.add_msg("system", err, "error")
 
-    def _from_voice(self, ev: dict, src: str):
+    def _from_voice(self, ev: dict, src: str, lst=None):
         try:
-            self.call_from_thread(self.on_voice, ev, src)
+            self.call_from_thread(self.on_voice, ev, src, lst)
         except Exception:                     # the app is closing
             pass
 
-    def on_voice(self, ev: dict, src: str):
+    def on_voice(self, ev: dict, src: str, lst=None):
+        if lst is not None and lst is not (self.listener if src == "ptt" else self.waker):
+            return                                  # an old listener we already let go of
         t = ev.get("type")
         if ev.get("text"):
             ev = {**ev, "text": voice.fix_names(ev["text"], self.note_names)}
@@ -1185,7 +1201,8 @@ class OfficeApp(App):
             msg = NEEDS_MODEL if t == "needs-model" else "Voice: " + ev.get("message", "something went wrong")
             if src == "wake":
                 self.voice_cfg["wake"] = False         # don't retry until /voice wake on
-                msg += "\nThe wake word is paused."
+                self.ears_failed = True
+                msg += "\nThe wake word and talk-over are paused."
             return self.add_msg("system", msg, "error")
         if src == "ptt":
             return self._ptt_event(t, ev)
@@ -1214,57 +1231,112 @@ class OfficeApp(App):
             self.listener = None
             self.mic_level = 0.0
             self.voice_state = "wake" if self.waker and self.waker.running else "off"
-            if self.voice_cfg["wake"] and not (self.waker and self.waker.running):
-                self.start_wake()
+            self.manage_ears()
+
+    def _voice_busy(self) -> bool:
+        return self.voice_turn and self.office.busy
+
+    def _open_mic(self) -> bool:
+        """Can you talk without the wake word right now? Just after "Jarvis", and (with talk-over on)
+        while it answers a spoken request, while it reads the answer, and for a few seconds after."""
+        now = time.time()
+        if now < self.wake_until:
+            return True
+        return bool(self.voice_cfg.get("followup", True) and self.voice_turn and
+                    (self.speaker.speaking or self._voice_busy() or now < self.follow_until))
 
     def _wake_event(self, t: str, ev: dict):
+        """The always-on listener: the wake word, talking over a reply, and follow-ups."""
         prompt = self.q("#prompt", Input)
         text = ev.get("text", "").strip()
         if t == "ready":
             if not self.listener:
                 self.voice_state = "wake"
-        elif t == "partial":
-            req = voice.after_wake(text)
-            if req is None and time.time() < self.wake_until:
-                req = text
-            if req is not None and (self.voice_draft or not prompt.value):
-                self.speaker.stop()
-                self.voice_draft = True
-                self.heard = req
-                prompt.value = req
-                prompt.cursor_position = len(req)
-                self.open_orb()
-        elif t == "final":
-            req = voice.after_wake(text)
-            if req is None and time.time() < self.wake_until:
-                req = text
-            if req is None:
-                return
-            if self.speaker.speaking and not re.match(r"\W*(hey\W+)?jarvis", text, re.I):
-                return                          # that was the office's own voice
-            if self.voice_draft:
-                prompt.value = ""
-                self.voice_draft = False
-            self.speaker.stop()
-            if not req.strip(" .,!?"):
-                self.wake_until = time.time() + 8
-                self.heard = ""
-                self.open_orb()
-                return
-            self.wake_until = 0.0
-            if req.strip(" .,!?").lower() in ("stop", "quiet", "be quiet", "shut up", "never mind", "cancel"):
-                return
-            self.voice_send(req)
-        elif t == "exit":
+            return
+        if t == "exit":
             self.waker = None
+            self.barging = False
             if not self.listener:
+                self.voice_state = "off"
+            return
+        if t not in ("partial", "final"):
+            return
+        req = voice.after_wake(text)
+        if req is None and (self._open_mic() or self.pending_spoken):
+            if not self.barging and not self.pending_spoken:      # mid-request, every word counts
+                if voice.is_echo(text, self.speaker.recent()):
+                    return                              # its own voice, picked up by the mic
+                # a few words before it counts: the room's noise shouldn't stop a run
+                if len(text.split()) < (3 if self._voice_busy() and not self.speaker.speaking else 2):
+                    return
+            req = text
+        if req is None:
+            return
+        if t == "partial":
+            if self.voice_draft or not prompt.value:
+                self.speaker.stop()                     # you're talking: it goes quiet
+                self.barging = True
+                self.voice_draft = True
+                self.heard = (self.pending_spoken + " " + req).strip()
+                prompt.value = self.heard
+                prompt.cursor_position = len(prompt.value)
+                if self.send_timer:                     # still talking: don't send yet
+                    self.send_timer.stop()
+                    self.send_timer = None
+                self.open_orb()
+            return
+        self.speaker.stop()
+        if not req.strip(" .,!?") and not self.pending_spoken:
+            self.wake_until = time.time() + 8
+            self.heard = ""
+            self.open_orb()
+            return
+        self.wake_until = 0.0
+        if not self.pending_spoken and req.strip(" .,!?").lower() in (
+                "stop", "quiet", "be quiet", "shut up", "never mind", "cancel", "that's all", "thanks", "thank you"):
+            self._clear_draft()
+            self.follow_until = 0.0
+            return
+        # wait for a pause before sending: the speech engine ends a phrase at every breath
+        self.pending_spoken = (self.pending_spoken + " " + req).strip()
+        self.heard = self.pending_spoken
+        prompt.value = self.pending_spoken
+        self.voice_draft = True
+        if self.send_timer:
+            self.send_timer.stop()
+        self.send_timer = self.set_timer(self.voice_cfg["pause"], self._flush_spoken)
+
+    def _clear_draft(self):
+        if self.voice_draft:
+            self.q("#prompt", Input).value = ""
+        self.voice_draft = self.barging = False
+
+    def _flush_spoken(self):
+        text, self.pending_spoken, self.send_timer = self.pending_spoken, "", None
+        self._clear_draft()
+        if text.strip(" .,!?"):
+            self.voice_send(text)
+
+    def manage_ears(self):
+        """Keep the always-on listener running exactly when it's needed: with the wake word on, or
+        (talk-over) around a spoken request. Push-to-talk has the mic to itself."""
+        if self.listener and self.listener.running:
+            return
+        want = not self.ears_failed and (self.voice_cfg["wake"] or self._open_mic())
+        if want and self.waker is None:
+            self.start_wake()
+        elif not want and self.waker is not None and not self.voice_draft:
+            self.waker.cancel()
+            self.waker = None
+            if self.voice_state == "wake":
                 self.voice_state = "off"
 
     def start_wake(self):
-        if self.waker and self.waker.running:
+        if self.waker is not None:             # running, or still starting
             return
-        self.waker = voice.Listener(lambda ev: self._from_voice(ev, "wake"), continuous=True,
-                                    locale=self.voice_cfg["locale"], hints=self.voice_hints())
+        lst = voice.Listener(lambda ev: self._from_voice(ev, "wake", lst), continuous=True,
+                             locale=self.voice_cfg["locale"], hints=self.voice_hints(), pause=self.voice_cfg["pause"])
+        self.waker = lst
         self._start_listener(self.waker)
 
     def voice_hints(self) -> list[str]:
@@ -1297,15 +1369,34 @@ class OfficeApp(App):
                 self.voice_state = "off"
 
     def voice_send(self, text: str):
-        """Send what was heard, as if typed. "at Claude, …" becomes @claude."""
+        """Send what was heard, as if typed. "at Claude, …" becomes @claude. If the office is still
+        on your last spoken request, that run stops: when you sent it only moments ago (your sentence
+        got cut off), the two halves go together; otherwise the new request replaces it."""
         text = text.strip()
         m = re.match(r"(?:at|@)\s*([A-Za-z][\w-]*)(?=[\s,:]|$)[\s,:]*(.*)", text, re.S | re.I)
         if m and m.group(1).lower() in AGENTS:
             text = f"@{m.group(1).lower()} {m.group(2)}".strip()
         if disco.is_trigger(text.strip(" .!?")):
             return self.party()
+        if self.voice_turn and self.run_active():
+            joined = time.time() - self.voice_sent_at < 12 and self.spoken_request
+            if joined:
+                text = self.spoken_request.rstrip(" .") + " " + text
+            self.workers.cancel_group(self, "office")
+            self.office.room.post("system", "note", "interrupted by a spoken request")
+            self.notify("Got the rest of it, asking again." if joined else "Stopped that; on to the new one.",
+                        timeout=3)
+            return self.set_timer(0.4, lambda: self._voice_send_now(text))
+        self._voice_send_now(text)
+
+    def _voice_send_now(self, text: str):
+        if self.office.busy:                 # the stopped run is still winding down
+            return self.set_timer(0.3, lambda: self._voice_send_now(text))
         self.voice_turn = True
+        self.voice_sent_at = time.time()
+        self.explain_turn = voice.wants_detail(text)
         self.spoken_request, self.orb_highlight = text, set()
+        self.office.reply_note = voice.style_note(text)
         self.send(self.expand_pasted(text), shown=text, kind="spoken")
 
     # ---- the orb ----
@@ -1325,6 +1416,7 @@ class OfficeApp(App):
 
     def _orb_closed(self):
         self.orb_showcase = False
+        self.follow_until = 0.0                # closing the orb ends the reply window
         self.q("#prompt").focus()
 
     def orb_info(self) -> dict:
@@ -1334,13 +1426,20 @@ class OfficeApp(App):
         if self.listener and self.voice_state in ("listening", "starting"):
             info = {"state": "listening", "level": self.mic_level, "label": "LISTENING",
                     "caption": self.heard or "go ahead, I'm listening"}
+        elif self.voice_draft and self.waker:
+            info = {"state": "listening", "level": self.mic_level, "label": "LISTENING", "caption": self.heard}
         elif time.time() < self.wake_until:
             info = {"state": "listening", "level": self.mic_level, "label": "YES?", "caption": "say your request"}
         elif self.speaker.speaking:
-            info = {"state": "speaking", "level": 0.5, "label": "SPEAKING", "caption": self.speaker.current}
+            info = {"state": "speaking", "level": 0.5, "label": "SPEAKING",
+                    "caption": self.speaker.current + ("\n(talk to cut in)" if self.voice_cfg.get("followup", True)
+                                                       else "\n(Ctrl+T to cut in)")}
         elif self.voice_turn and self.office.busy:
             who = self.office.manager_name if self.office.mode == "manager" else f"{self.office.mode} mode"
             info = {"state": "thinking", "label": f"WORKING · {who}", "caption": self.spoken_request}
+        elif self.waker and self._open_mic() and self.voice_turn:
+            info = {"state": "listening", "level": self.mic_level, "label": "GO AHEAD",
+                    "caption": "reply any time · any key to close"}
         elif self.orb_showcase:
             st_ = vault.stats(self.office.privacy)
             name = st_["root"].name if st_["root"] else "no vault"
@@ -1362,11 +1461,12 @@ class OfficeApp(App):
         if mode == "off" or (mode == "voice" and not self.voice_turn) or not self.speaker.available:
             return
         head = kind.split(" · ")[0]
+        limit = voice.DETAIL_LIMIT if self.explain_turn else voice.SPOKEN_LIMIT
         if speaker == "manager" and head in ("final", "quick"):
-            self.speaker.say(voice.speakable(text))
+            self.speaker.say(voice.speakable(text, limit))
         elif speaker in AGENTS and head in ("direct", "equal"):
             name = self.SAY_NAME.get(speaker, speaker.capitalize())
-            self.speaker.say(f"{name}: " + voice.speakable(text, 350))
+            self.speaker.say(f"{name}: " + voice.speakable(text, limit // 2 if self.explain_turn else 350))
         elif speaker == "system" and kind == "council · vote":
             m = re.search(r"Council decision: (\w+)", text)
             if m:

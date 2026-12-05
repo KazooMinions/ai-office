@@ -692,14 +692,16 @@ async def test_tui():
         class FakeSpeaker:
             available, voice = True, "Daniel"
             def __init__(self): self.said, self.stops = [], 0
+            current = ""
             def say(self, text): self.said.append(text)
-            def stop(self): self.stops += 1
+            def stop(self): self.stops += 1; self.speaking = False
+            def recent(self, seconds=4.0): return [self.current] if self.current else []
             speaking = False
 
         class FakeListener:
             made = []
-            def __init__(self, on_event, continuous=False, locale="en-US", hints=None):
-                self.hints = hints
+            def __init__(self, on_event, continuous=False, locale="en-US", hints=None, pause=2.0):
+                self.hints, self.pause = hints, pause
                 self.continuous, self._run = continuous, False
                 FakeListener.made.append(self)
             def start(self): self._run = True
@@ -708,6 +710,7 @@ async def test_tui():
             def cancel(self): self._run = False
         real_listener, voice.Listener = voice.Listener, FakeListener
         app.speaker = FakeSpeaker()
+        app.voice_cfg["pause"] = 0.4             # a short pause, to keep the test quick
         prompt = app.query_one("#prompt", Input)
         import orb
         await pilot.press("ctrl+t")
@@ -738,11 +741,56 @@ async def test_tui():
             if not app.office.busy and app.speaker.said:
                 break
         assert app.speaker.said == ["claude result."], app.speaker.said     # the manager's quick answer
+        import voice as voice_mod
+        assert voice_mod.BRIEF_NOTE in LAST["claude"], "spoken requests ask for a short answer"
+        # after it answers, the mic stays open for a reply: no Ctrl+T
+        await pilot.pause(0.4)
+        ears = app.waker
+        assert ears and ears.continuous and ears.running, "talk-over listener is on"
+        assert isinstance(app.screen, orb.JarvisScreen) and app.orb_info()["label"] == "GO AHEAD"
+        # its own voice coming back through the mic is ignored
+        app.speaker.speaking, app.speaker.current = True, "The answer is forty two and that is final."
+        app.on_voice({"type": "partial", "text": "the answer is forty two"}, "wake")
+        app.on_voice({"type": "final", "text": "The answer is forty two."}, "wake")
+        assert not app.voice_draft and prompt.value == ""
+        # …but you talking over it cuts it off, and what you say is the next request
+        stops = app.speaker.stops
+        app.on_voice({"type": "partial", "text": "wait, can you explain"}, "wake")
+        assert app.speaker.stops > stops and app.voice_draft and app.orb_info()["label"] == "LISTENING"
+        app.on_voice({"type": "final", "text": "Wait, can you explain that in detail?"}, "wake")
         for _ in range(40):
             await pilot.pause(0.1)
-            if not isinstance(app.screen, orb.JarvisScreen):
+            if not app.office.busy and len(app.speaker.said) > 1:
                 break
-        assert not isinstance(app.screen, orb.JarvisScreen), "the orb goes away when it's done"
+        assert any(voice_mod.DETAIL_NOTE in h for h in app.office.room.history()[-2:]), \
+            "asking to explain gets the long answer"
+        assert app.explain_turn
+        # your sentence got cut off: keep talking and the two halves go together
+        app.voice_send("@gpt tell me")
+        await pilot.pause(0.12)
+        assert app.run_active()
+        app.voice_send("about the weather on Mars")
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if not app.office.busy and "weather" in LAST.get("gpt", ""):
+                break
+        assert "tell me about the weather on Mars" in LAST["gpt"], LAST["gpt"][:200]
+        assert "@gpt tell me about the weather on Mars" in app.history
+        # Esc stops a run (this used to crash: Textual has its own _running)
+        app.voice_send("@gpt one more thing")
+        await pilot.pause(0.12)
+        assert app.run_active()
+        app.action_stop()
+        await pilot.pause(0.3)
+        assert not app.run_active() and not app.office.busy
+        # any key closes the orb and ends the reply window
+        await pilot.pause(0.3)
+        await pilot.press("x")
+        await pilot.pause(0.4)
+        assert not isinstance(app.screen, orb.JarvisScreen)
+        app.voice_turn = False
+        await pilot.pause(0.4)
+        assert app.waker is None, "the listener stops when there's nothing to listen for"
         con = Console(record=True, width=200, file=open("/dev/null", "w"))
         for w in app.main.query(".msg.you"):
             con.print(getattr(w, "content", ""))
@@ -769,6 +817,7 @@ async def test_tui():
         await pilot.press(*"/voice wake on", "enter")
         await pilot.pause(0.4)
         assert st.load()["voice"]["wake"] is True
+        app.voice_cfg["pause"] = 0.4             # /voice reloads the settings
         waker = app.waker
         assert waker and waker.continuous and waker.running
         app.on_voice({"type": "ready"}, "wake")
@@ -780,7 +829,11 @@ async def test_tui():
         assert isinstance(app.screen, orb.JarvisScreen) and app.orb_info()["label"] == "YES?"
         app.on_voice({"type": "partial", "text": "at GPT say"}, "wake")
         assert prompt.value == "at GPT say"
-        app.on_voice({"type": "final", "text": "At GPT, say hi."}, "wake")
+        app.on_voice({"type": "final", "text": "At GPT,"}, "wake")
+        app.on_voice({"type": "partial", "text": "say"}, "wake")
+        assert prompt.value == "At GPT, say", "a breath doesn't send it"
+        app.on_voice({"type": "final", "text": "say hi."}, "wake")
+        await pilot.pause(0.7)
         assert prompt.value == "" and app.wake_until == 0
         for _ in range(30):
             await pilot.pause(0.1)
@@ -788,6 +841,7 @@ async def test_tui():
                 break
         assert app.speaker.said[-1].startswith("G P T: gpt result"), app.speaker.said[-1:]
         assert "say hi" in LAST["gpt"]
+        app.voice_turn = False                  # done talking: let the orb fade
         for _ in range(40):
             await pilot.pause(0.1)
             if not isinstance(app.screen, orb.JarvisScreen):
@@ -817,6 +871,12 @@ async def test_tui():
         await pilot.press(*"/voice wake off", "enter")
         await pilot.pause(0.3)
         assert not waker.running and app.waker is None and st.load()["voice"]["wake"] is False
+        await pilot.press(*"/voice pause 3", "enter")
+        await pilot.pause(0.3)
+        assert st.load()["voice"]["pause"] == 3.0 and app.voice_cfg["pause"] == 3.0
+        await pilot.press(*"/voice followup off", "enter")
+        await pilot.pause(0.3)
+        assert st.load()["voice"]["followup"] is False
         voice.Listener = real_listener
         # drag GEMINI's name onto the manager seat
         await pilot.mouse_down("#card-gemini .grip")

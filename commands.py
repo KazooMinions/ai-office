@@ -149,6 +149,10 @@ def _attach(office, text: str):
         if not vault.linked(text, office.privacy):
             office.out.show("system", "from your vault: " + ", ".join(n.name for n in notes), "")
     att = attach.expand(text, paths, office.session_dir() / "attachments", office.privacy)
+    if note := getattr(office, "reply_note", ""):       # spoken request: how long the answer should be
+        office.reply_note = ""
+        att.prompt, att.inline = f"{att.prompt}\n\n{note}", f"{att.inline}\n\n{note}"
+        att.full = f"{att.full}\n\n{note}" if att.full else att.full
     if att.files:
         office.out.show("system", "attached: " + ", ".join(a.label for a in att.files)
                         + ("  (private: only fm may see it)" if att.private else ""), "")
@@ -232,7 +236,8 @@ HOW TO
                           its -cloud models). Cloud calls that quote them are blocked. /privacy.
   Talk to it              Ctrl+T (or click ◉ left of the prompt) and speak; it sends when you
                           stop and reads the answer aloud. /voice wake on: say "Jarvis, …".
-                          Speech is turned into text on this Mac. /voice for settings.
+                          Talk over it to cut in; reply right after it speaks. Spoken answers
+                          are short unless you say "explain". Speech stays on this Mac. /voice
   Use your vault          [[Note]] attaches a note from your Obsidian vault (type [[ to pick).
                           Asking about "my notes" brings the best matches. /vault search, open, orb.
   Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.
@@ -571,7 +576,8 @@ async def _mode(office, args):
     office.out.show("system", f"Mode set to {office.mode} (saved).", "/mode")
 
 
-VOICE_DEFAULT = {"wake": False, "replies": "voice", "voice": voice.VOICE, "locale": "en-US", "orb": True}
+VOICE_DEFAULT = {"wake": False, "replies": "voice", "voice": voice.VOICE, "locale": "en-US", "orb": True,
+                 "pause": voice.PAUSE, "followup": True}
 NEEDS_MODEL = ("Voice needs Apple's on-device English speech model, which isn't on this Mac yet. "
                "Type /voice setup to download it (once; macOS keeps it, like dictation).")
 
@@ -623,8 +629,8 @@ async def _vault(office, args):
     say("Usage: /vault [search WORDS|open NOTE|orb]", "error")
 
 
-@command("voice", "/voice [setup|wake on|off|replies on|always|off|voice NAME|orb on|off|test]",
-         "Talk to the office (Ctrl+T) and hear it answer; \"Jarvis, …\" wake word")
+@command("voice", "/voice [setup|pause S|followup on|off|wake on|off|replies …|voice NAME|orb on|off|test]",
+         "Talk to the office (Ctrl+T) and hear it answer; talk over it to cut in; \"Jarvis, …\" wake word")
 async def _voice(office, args):
     cfg = voice_settings(office)
     sub = args[0].lower() if args else ""
@@ -649,6 +655,10 @@ async def _voice(office, args):
                    f"  wake word     {'on: say \"Jarvis, …\" any time' if cfg['wake'] else 'off  (/voice wake on)'}\n"
                    f"  replies       {replies}  (/voice replies on|always|off)\n"
                    f"  voice         {cfg['voice']}  (/voice voice NAME · /voice voices · /voice test)\n"
+                   f"  pause         {cfg['pause']:g} s of quiet sends it  (/voice pause SECONDS)\n"
+                   f"  talk-over     {'on: talk over it to cut in, reply right after it speaks' if cfg['followup'] else 'off'}"
+                   "  (/voice followup on|off)\n"
+                   "  answers       short when you speak; say \"explain…\" or \"in detail\" for a long one\n"
                    f"  orb           {'on' if cfg['orb'] else 'off'}  (/voice orb on|off · /vault orb to look at it)\n"
                    "Your voice is turned into text on this Mac; only the text goes to the AIs, as if typed.")
     if sub == "setup":
@@ -692,6 +702,20 @@ async def _voice(office, args):
             hook("Good evening. The office is listening. What shall we work on?")
             return say(f"Speaking as {cfg['voice']}…")
         return say("Voice works in the dashboard.", "error")
+    if sub == "pause":
+        try:
+            secs = float(args[1])
+        except (IndexError, ValueError):
+            return say(f"Usage: /voice pause SECONDS   (now {cfg['pause']:g}; how long a pause sends what you said)",
+                       "error")
+        secs = max(0.8, min(6.0, secs))
+        _voice_save(office, pause=secs)
+        return say(f"It now waits {secs:g} s of quiet before sending.")
+    if sub in ("followup", "follow-up", "talkover", "barge"):
+        on = (args[1].lower() if len(args) > 1 else "on") in ("on", "yes", "true", "1")
+        _voice_save(office, followup=on)
+        return say("Talk-over on: talk while it answers to cut in, and reply right after it speaks, no Ctrl+T."
+                   if on else "Talk-over off: press Ctrl+T (or Esc) to cut in.")
     if sub == "orb":
         on = (args[1].lower() if len(args) > 1 else "on") in ("on", "yes", "true", "1")
         _voice_save(office, orb=on)

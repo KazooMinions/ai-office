@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -27,6 +28,39 @@ WAKE_SOUNDALIKES = {"jarvis": ["jarvis", "jarvis's", "jervis", "javis", "jarvys"
 VOICE = "Daniel"          # en_GB; the closest built-in to a butler AI. /voice voice <name> changes it
 RATE = 195                # words per minute
 SPOKEN_LIMIT = 600        # characters read aloud per reply; the rest stays on screen
+DETAIL_LIMIT = 2500       # …when you asked for an explanation
+PAUSE = 2.0               # seconds of quiet that end what you're saying (/voice pause)
+FOLLOW_UP = 8.0           # seconds after it answers when you can reply without Ctrl+T
+
+# Spoken requests get short answers unless you ask for an explanation.
+DETAIL = re.compile(
+    r"\b(explain\w*|describe|walk me through|in detail|detailed|elaborate|teach me|tell me more|"
+    r"tell me everything|go deeper|deep dive|break (it |this |that )?down|step by step|"
+    r"long answer|full answer|in depth|thoroughly)\b", re.I)
+BRIEF_NOTE = ("(Spoken request: your answer will be read aloud. Reply in one to three short, conversational "
+              "sentences. No lists, headings, tables or code unless asked. If more detail would help, offer it "
+              "in a few words at the end.)")
+DETAIL_NOTE = ("(Spoken request: your answer will be read aloud. They asked for an explanation, so explain "
+               "fully, in plain spoken language: short paragraphs, no tables, code only if it's essential.)")
+
+
+def wants_detail(text: str) -> bool:
+    return bool(DETAIL.search(text))
+
+
+def style_note(text: str) -> str:
+    """The instruction that goes with a spoken request (the user never sees it)."""
+    return DETAIL_NOTE if wants_detail(text) else BRIEF_NOTE
+
+
+def is_echo(heard: str, spoken: list[str]) -> bool:
+    """Did the mic just pick up the office's own voice? True when most of the heard words are
+    words it was saying a moment ago."""
+    words = re.findall(r"[a-z0-9']+", heard.lower())
+    if not words or not spoken:
+        return False
+    pool = set(re.findall(r"[a-z0-9']+", " ".join(spoken).lower()))
+    return sum(w in pool for w in words) / len(words) >= 0.6
 
 
 # ---- the listening helper ----
@@ -146,14 +180,20 @@ class Listener:
     """One run of bin/listen. on_event(dict) is called from a background thread for every line
     it prints, then once with {"type": "exit", "code": n} when it ends."""
 
-    def __init__(self, on_event, continuous: bool = False, locale: str = "en-US", hints: list[str] | None = None):
+    def __init__(self, on_event, continuous: bool = False, locale: str = "en-US", hints: list[str] | None = None,
+                 pause: float = PAUSE):
         self.on_event, self.continuous, self.locale, self.hints = on_event, continuous, locale, hints or []
+        self.pause = pause
+        self.cancelled = False
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> str | None:
         if err := build():
             return err
-        args = [str(HELPER), "--continuous" if self.continuous else "--once", "--locale", self.locale]
+        if self.cancelled:
+            return None
+        args = [str(HELPER), "--continuous" if self.continuous else "--once", "--locale", self.locale,
+                "--silence", str(self.pause)]
         if self.hints:
             f = tempfile.NamedTemporaryFile("w", prefix="office-hints-", suffix=".txt", delete=False)
             f.write("\n".join(self.hints))
@@ -162,6 +202,8 @@ class Listener:
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
         threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+        if self.cancelled:                    # cancelled while it was starting
+            self.proc.terminate()
         return None
 
     def _read(self, proc):
@@ -188,6 +230,7 @@ class Listener:
 
     def cancel(self):
         """Stop listening and drop it."""
+        self.cancelled = True
         if self.running:
             self.proc.terminate()
 
@@ -256,6 +299,7 @@ class Speaker:
         self.voice, self.rate = voice, rate
         self.queue: list[str] = []
         self.current = ""                     # what it's saying now (the orb's caption)
+        self.said: list[tuple[float, str]] = []   # (when it finished, text): for echo checks
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.available = bool(shutil.which("say"))
@@ -291,8 +335,17 @@ class Speaker:
     def _wait(self, proc):
         proc.wait()
         with self.lock:
+            self.said = [x for x in self.said if time.time() - x[0] < 10] + [(time.time(), self.current)]
             if self.proc is proc:
                 self._next()
+
+    def recent(self, seconds: float = 4.0) -> list[str]:
+        """What it's saying now and what it finished saying in the last few seconds."""
+        now = time.time()
+        out = [t for when, t in self.said if now - when < seconds]
+        if self.speaking:
+            out.append(self.current)
+        return out
 
     @property
     def speaking(self) -> bool:
@@ -302,5 +355,6 @@ class Speaker:
         with self.lock:
             self.queue.clear()
             if self._busy():
+                self.said.append((time.time(), self.current))     # its echo may still be in the room
                 self.proc.terminate()
             self.proc = None
