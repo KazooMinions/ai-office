@@ -27,6 +27,7 @@ import attach
 import config
 import project
 import state as st
+import voice
 from adapters import AGENTS, KINDS, LIMITS, AgentError, strengths
 
 
@@ -221,10 +222,13 @@ HOW TO
                           vision models in Ollama (gemma4) can see it.
   Keep notes private      Private notes only go to local seats: fm ("system") and ollama (not
                           its -cloud models). Cloud calls that quote them are blocked. /privacy.
+  Talk to it              Ctrl+T (or click ◉ left of the prompt) and speak; it sends when you
+                          stop and reads the answer aloud. /voice wake on: say "Jarvis, …".
+                          Speech is turned into text on this Mac. /voice for settings.
   Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.
   Keys                    ↑↓ earlier prompts · Ctrl+G write a long prompt in your editor ·
-                          Esc stop · Ctrl+Y copy answer · Ctrl+E save minutes & quit ·
-                          Ctrl+Q quit · Ctrl+B side panel · Ctrl+L clear feed
+                          Esc stop · Ctrl+T talk · Ctrl+Y copy answer · Ctrl+E save minutes &
+                          quit · Ctrl+Q quit · Ctrl+B side panel · Ctrl+L clear feed
 
 COMMANDS  (type / to pick one; ↑↓ to move, Tab to complete, Enter to run)"""
     lines = [guide] + [f"  {c.usage.ljust(width)}  {c.summary}{'  (model)' if c.models else ''}"
@@ -555,6 +559,97 @@ async def _mode(office, args):
         return office.out.show("system", "Usage: /mode manager|equal|council", "error")
     office.set_mode(m)
     office.out.show("system", f"Mode set to {office.mode} (saved).", "/mode")
+
+
+VOICE_DEFAULT = {"wake": False, "replies": "voice", "voice": voice.VOICE, "locale": "en-US"}
+NEEDS_MODEL = ("Voice needs Apple's on-device English speech model, which isn't on this Mac yet. "
+               "Type /voice setup to download it (once; macOS keeps it, like dictation).")
+
+
+def voice_settings(office) -> dict:
+    return {**VOICE_DEFAULT, **office.state.get("voice", {})}
+
+
+def _voice_save(office, **changes):
+    office.state["voice"] = {**voice_settings(office), **changes}
+    st.save(office.state)
+    if hook := getattr(office.out, "voice_changed", None):     # the dashboard applies it now
+        hook()
+
+
+@command("voice", "/voice [setup|wake on|off|replies on|always|off|voice NAME|voices|test]",
+         "Talk to the office (Ctrl+T) and hear it answer; \"Jarvis, …\" wake word")
+async def _voice(office, args):
+    cfg = voice_settings(office)
+    sub = args[0].lower() if args else ""
+    say = lambda text, tag="/voice": office.out.show("system", text, tag)
+    if not sub:
+        info = await asyncio.to_thread(voice.check, cfg["locale"])
+        if "error" in info:
+            model, mic = info["error"], "?"
+        else:
+            model = {"installed": f"installed ({info.get('locale', cfg['locale'])}), runs on this Mac",
+                     "not-installed": "not downloaded yet: /voice setup",
+                     "downloading": "downloading…"}.get(info.get("model"), "not supported here")
+            mic = {"allowed": "allowed", "ask": "macOS asks the first time you talk",
+                   "denied": "blocked: System Settings › Privacy & Security › Microphone › your terminal"
+                   }.get(info.get("mic"), info.get("mic", "?"))
+        replies = {"voice": "read aloud when you spoke the request", "always": "always read aloud",
+                   "off": "never read aloud"}[cfg["replies"]]
+        return say("VOICE   Ctrl+T (or click the ◉ mic) and talk; it sends when you stop.\n"
+                   "        Ctrl+T again sends early · Esc cancels, or hushes a reply being read.\n"
+                   f"  speech model  {model}\n"
+                   f"  microphone    {mic}\n"
+                   f"  wake word     {'on: say \"Jarvis, …\" any time' if cfg['wake'] else 'off  (/voice wake on)'}\n"
+                   f"  replies       {replies}  (/voice replies on|always|off)\n"
+                   f"  voice         {cfg['voice']}  (/voice voice NAME · /voice voices · /voice test)\n"
+                   "Your voice is turned into text on this Mac; only the text goes to the AIs, as if typed.")
+    if sub == "setup":
+        info = await asyncio.to_thread(voice.check, cfg["locale"])
+        if "error" in info:
+            return say(info["error"], "error")
+        if info.get("model") == "installed":
+            return say("The speech model is already installed. Press Ctrl+T and talk.")
+        office.out.status("downloading Apple's speech model")
+        res = await asyncio.to_thread(voice.install_model, cfg["locale"])
+        if res.get("model") != "installed":
+            return say(res.get("error") or res.get("message") or "The download didn't finish.", "error")
+        return say("Speech model installed. Press Ctrl+T (or click ◉) and talk.")
+    if sub == "wake":
+        on = (args[1].lower() if len(args) > 1 else "on") in ("on", "yes", "true", "1")
+        _voice_save(office, wake=on)
+        return say("Wake word on: say \"Jarvis\" and then your request, any time the dashboard is open. "
+                   "The mic stays open while it's on (on this Mac only)." if on else "Wake word off.")
+    if sub == "replies":
+        m = {"on": "voice", "voice": "voice", "always": "always", "off": "off"}.get(
+            args[1].lower() if len(args) > 1 else "", None)
+        if not m:
+            return say("Usage: /voice replies on|always|off", "error")
+        _voice_save(office, replies=m)
+        return say({"voice": "Replies to spoken requests are read aloud.", "always": "Every reply is read aloud.",
+                    "off": "Replies stay silent."}[m])
+    if sub == "voices":
+        names = await asyncio.to_thread(voice.voices)
+        return say("Voices on this Mac: " + ", ".join(names) + "\nDaniel (British) is the default butler. "
+                   "More in System Settings › Accessibility › Spoken Content.")
+    if sub == "voice":
+        name = " ".join(args[1:]).strip()
+        if not name:
+            return say("Usage: /voice voice NAME   (/voice voices lists them)", "error")
+        if not await asyncio.to_thread(voice.has_voice, name):
+            return say(f"No voice called {name}. /voice voices lists them.", "error")
+        _voice_save(office, voice=name)
+        return say(f"Voice set to {name}. /voice test to hear it.")
+    if sub == "test":
+        if hook := getattr(office.out, "speak", None):
+            hook("Good evening. The office is listening. What shall we work on?")
+            return say(f"Speaking as {cfg['voice']}…")
+        return say("Voice works in the dashboard.", "error")
+    if sub in ("stop", "hush"):
+        if hook := getattr(office.out, "hush", None):
+            hook()
+        return
+    say("Usage: /voice [setup|wake on|off|replies on|always|off|voice NAME|voices|test]", "error")
 
 
 def copy_text(text: str):

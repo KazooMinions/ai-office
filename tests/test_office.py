@@ -8,6 +8,7 @@ import subprocess
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -458,6 +459,27 @@ async def test_headless_and_mcp():
     assert "Withheld" in sent[3]["result"]["content"][0]["text"], sent[3]   # fm echoes private text: not to the caller
 
 
+def test_voice():
+    import voice
+    assert voice.after_wake("Hey Jarvis, what is a Lagrange point?") == "what is a Lagrange point?"
+    assert voice.after_wake("Jarvis.") == ""
+    assert voice.after_wake("Jervis open the outputs") == "open the outputs"
+    assert voice.after_wake("the weather is nice") is None
+    said = voice.speakable("## Plan\nThe **answer**: see [docs](https://x.y) and `f()`.\n- one\n"
+                           "```python\nprint(1)\n```\n| a | b |\n|---|---|\nDone!")
+    assert said == "Plan. The answer: see docs and f(). one. The code is on screen. Done!", said
+    long = voice.speakable("This is a sentence. " * 80)
+    assert len(long) < 700 and long.endswith("The rest is on screen."), long
+    # real transcription, only if Apple's speech model is on this Mac (/voice setup)
+    if voice.check().get("model") == "installed" and voice.has_voice("Daniel"):
+        wav = TMP / "hello.aiff"
+        subprocess.run(["say", "-v", "Daniel", "-o", str(wav), "Hello office, what is a Lagrange point?"], check=True)
+        heard = voice.transcribe_file(str(wav)).lower()
+        assert "lagrange" in heard and "office" in heard, heard
+    else:
+        print("  (voice: speech model not installed, skipped the real transcription check)")
+
+
 async def test_tui():
     import state as st
     import tui
@@ -619,6 +641,97 @@ async def test_tui():
         await pilot.click("#busy")
         await pilot.pause(0.2)
         assert app.office.mode == "manager" and "resting" not in str(app.query_one(Seat).render())
+        # 🎙 voice: Ctrl+T listens, the words fill the prompt, a pause sends them, the answer is read aloud
+        import voice
+        import tui as tui_mod
+
+        class FakeSpeaker:
+            available, voice = True, "Daniel"
+            def __init__(self): self.said, self.stops = [], 0
+            def say(self, text): self.said.append(text)
+            def stop(self): self.stops += 1
+            speaking = False
+
+        class FakeListener:
+            made = []
+            def __init__(self, on_event, continuous=False, locale="en-US"):
+                self.continuous, self._run = continuous, False
+                FakeListener.made.append(self)
+            def start(self): self._run = True
+            running = property(lambda self: self._run)
+            def finish(self): self.finished = True
+            def cancel(self): self._run = False
+        real_listener, voice.Listener = voice.Listener, FakeListener
+        app.speaker = FakeSpeaker()
+        prompt = app.query_one("#prompt", Input)
+        await pilot.press("ctrl+t")
+        await pilot.pause(0.3)
+        ptt = app.listener
+        assert ptt and ptt.running and not ptt.continuous and app.voice_state == "starting"
+        app.on_voice({"type": "ready"}, "ptt")
+        app.on_voice({"type": "level", "v": 0.6}, "ptt")
+        assert app.voice_state == "listening" and app.mic_level == 0.6
+        app.on_voice({"type": "partial", "text": "what is the"}, "ptt")
+        assert prompt.value == "what is the", "you see the words as they're heard"
+        await pilot.pause(0.15)
+        assert "listening" in str(app.query_one("#busy").render())
+        if os.environ.get("VOICE_SHOT"):
+            app.save_screenshot(os.environ["VOICE_SHOT"])
+        await pilot.press("ctrl+t")                            # again: send now
+        assert getattr(ptt, "finished", False)
+        app.on_voice({"type": "final", "text": "What is the answer?"}, "ptt")
+        ptt._run = False
+        app.on_voice({"type": "exit", "code": 0}, "ptt")
+        assert prompt.value == "" and app.voice_turn and app.listener is None and app.voice_state == "off"
+        for _ in range(60):
+            await pilot.pause(0.1)
+            if not app.office.busy and app.speaker.said:
+                break
+        assert app.speaker.said == ["claude result."], app.speaker.said     # the manager's quick answer
+        con = Console(record=True, width=200, file=open("/dev/null", "w"))
+        for w in app.query(".msg.you"):
+            con.print(getattr(w, "content", ""))
+        assert "spoken" in con.export_text(), "spoken requests are marked"
+        # a typed request is not read aloud
+        n = len(app.speaker.said)
+        await pilot.press(*"@gpt typed question", "enter")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if not app.office.busy:
+                break
+        assert len(app.speaker.said) == n, app.speaker.said[n:]
+        # Esc while listening cancels and clears the words
+        await pilot.press("ctrl+t")
+        await pilot.pause(0.2)
+        app.on_voice({"type": "partial", "text": "never mind"}, "ptt")
+        await pilot.press("escape")
+        assert not app.listener.running and prompt.value == ""
+        app.on_voice({"type": "exit", "code": 15}, "ptt")
+        # wake word: "/voice wake on", then "Jarvis" … "at GPT, say hi" → @gpt, answered aloud
+        await pilot.press(*"/voice wake on", "enter")
+        await pilot.pause(0.4)
+        assert st.load()["voice"]["wake"] is True
+        waker = app.waker
+        assert waker and waker.continuous and waker.running
+        app.on_voice({"type": "ready"}, "wake")
+        assert app.voice_state == "wake"
+        app.on_voice({"type": "final", "text": "the weather is nice today"}, "wake")
+        app.on_voice({"type": "final", "text": "Jarvis."}, "wake")
+        assert app.wake_until > time.time(), "the wake word alone waits for the request"
+        app.on_voice({"type": "partial", "text": "at GPT say"}, "wake")
+        assert prompt.value == "at GPT say"
+        app.on_voice({"type": "final", "text": "At GPT, say hi."}, "wake")
+        assert prompt.value == "" and app.wake_until == 0
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if not app.office.busy and len(app.speaker.said) > n:
+                break
+        assert app.speaker.said[-1].startswith("G P T: gpt result"), app.speaker.said[-1:]
+        assert "say hi" in LAST["gpt"]
+        await pilot.press(*"/voice wake off", "enter")
+        await pilot.pause(0.3)
+        assert not waker.running and app.waker is None and st.load()["voice"]["wake"] is False
+        voice.Listener = real_listener
         # drag GEMINI's name onto the manager seat
         await pilot.mouse_down("#card-gemini .grip")
         await pilot.hover("#seat")
@@ -634,6 +747,7 @@ async def test_tui():
 
 if __name__ == "__main__":
     test_parse()
+    test_voice()
     asyncio.run(test_flow())
     asyncio.run(test_write())
     asyncio.run(test_headless_and_mcp())

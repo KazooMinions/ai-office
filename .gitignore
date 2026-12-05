@@ -21,3 +21,4 @@ bin/fm-ask
 
 # write mode: per-agent git worktrees
 worktrees/
+bin/listen

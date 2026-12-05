@@ -31,8 +31,9 @@ import state as st
 import config
 import disco
 import mascots
+import voice
 from adapters import AGENTS, LIMITS
-from commands import REGISTRY, dispatch, is_long
+from commands import NEEDS_MODEL, REGISTRY, dispatch, is_long, voice_settings
 from office import Office, load_minutes
 
 BANNER = (" ▄▀▄ ▀█▀   █▀█ █▀▀ █▀▀ ▀█▀ █▀▀ █▀▀\n"      # 5-pixel-tall letters, so E, F and C
@@ -233,6 +234,32 @@ class Seat(Static):
         return t
 
 
+class MicButton(Static):
+    """◉ left of the prompt: click (or Ctrl+T) to talk. Shows a level meter while listening,
+    a green dot while the wake word is armed, and ♪ while a reply is read aloud."""
+    ALLOW_SELECT = False
+    LEVELS = " ▁▂▃▄▅▆▇█"
+
+    def render(self) -> Text:
+        app = self.app
+        if app.voice_state == "listening":
+            lv = app.mic_level
+            bars = "".join(self.LEVELS[max(0, min(8, int(lv * 8 * (0.6 + 0.4 * ((app.frame + i) % 3) / 2))))]
+                           for i in range(3))
+            return Text.assemble(("●", "bold #ff5f5f" if app.frame % 8 < 5 else "#8a2f2f"), (" " + bars, "#ff8787"))
+        if app.voice_state == "starting":
+            return Text(SPIN[app.frame % len(SPIN)] + " mic", style="#d97757")
+        if app.speaker.speaking:
+            return Text("♪ " + "♫♪"[app.frame // 3 % 2] + "  ", style="bold #5fafff")
+        if app.voice_state == "wake":
+            return Text.assemble(("◉", "bold #87d787"), (" ^T", "#5a5a5a"))
+        return Text.assemble(("◉", "#8a8a8a"), (" ^T", "#5a5a5a"))
+
+    def on_click(self):
+        self.app.action_voice()
+        self.app.query_one("#prompt").focus()
+
+
 class PromptInput(Input):
     """The prompt box. Up/Down/Tab drive the slash-command menu while it's open.
 
@@ -318,6 +345,15 @@ class Sink:
     def refresh(self):
         self.app.refresh_staff()
 
+    def voice_changed(self):
+        self.app.apply_voice_settings()
+
+    def speak(self, text):
+        self.app.speaker.say(text)
+
+    def hush(self):
+        self.app.speaker.stop()
+
 
 def make_msg(speaker: str, text: str, kind: str):
     hue = HUE.get(speaker, "#8a8a8a")
@@ -377,7 +413,11 @@ class OfficeApp(App):
            border-top: none; border-right: none; border-bottom: none; }
     .msg.you { background: #1f1f1f; }
     .fold { padding: 0; }
-    #prompt { margin: 0 1; border: tall #3a3a3a; background: #161616; }
+    #inputrow { height: auto; }
+    #mic { width: 7; height: 3; margin: 0 0 0 1; border: tall #3a3a3a; background: #161616;
+           content-align: center middle; }
+    #mic:hover { border: tall #d97757; }
+    #prompt { width: 1fr; margin: 0 1; border: tall #3a3a3a; background: #161616; }
     #cmds { display: none; max-height: 14; margin: 0 1; background: #1a1a1a; border: round #3a3a3a; }
     #cmds.open { display: block; }
     #prompt:focus { border: tall #d97757; }
@@ -391,6 +431,7 @@ class OfficeApp(App):
         Binding("ctrl+e", "end", "Save minutes & quit", priority=True),
         Binding("ctrl+b", "panel", "Side panel"),
         Binding("ctrl+l", "clear", "Clear feed"),
+        Binding("ctrl+t", "voice", "Talk", priority=True),
         Binding("ctrl+y", "copy_answer", "Copy answer", priority=True),
         Binding("ctrl+g", "editor", "Editor", priority=True),
         Binding("ctrl+q", "quit_now", "Quit", priority=True),
@@ -413,6 +454,16 @@ class OfficeApp(App):
         self.pasted: dict[str, Path] = {}     # "[image 1]" → the file it stands for
         self.gemini_quota = ""
         self.show_mascots = self.office.state.get("mascots", True)
+        # voice: push-to-talk listener, wake-word listener, and the reader
+        self.voice_cfg = voice_settings(self.office)
+        self.speaker = voice.Speaker(self.voice_cfg["voice"])
+        self.listener: voice.Listener | None = None
+        self.waker: voice.Listener | None = None
+        self.voice_state = "off"            # off | starting | listening | wake
+        self.mic_level = 0.0
+        self.voice_turn = False             # the request being answered was spoken
+        self.wake_until = 0.0               # "Jarvis" said alone: the next phrase is the request
+        self.voice_draft = False            # the prompt holds words being heard
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -435,8 +486,10 @@ class OfficeApp(App):
             with Vertical():
                 yield VerticalScroll(id="feed")
                 yield OptionList(id="cmds")
-                yield PromptInput(placeholder="Ask the office…   / for commands · @claude @gpt … to chat with one · "
-                                        "drag a file in or Ctrl+V a picture · ↑ history · Ctrl+G editor", id="prompt")
+                with Horizontal(id="inputrow"):
+                    yield MicButton(id="mic")
+                    yield PromptInput(placeholder="Ask the office…   / for commands · @claude @gpt … to chat with one"
+                                            " · Ctrl+T talk · Ctrl+V a picture · ↑ history", id="prompt")
             with Vertical(id="panel"):
                 yield Static(id="env")
                 yield Static(id="conn")
@@ -468,6 +521,8 @@ class OfficeApp(App):
         self.update_panel()
         self.paint_title()
         self.tick()
+        if self.voice_cfg["wake"]:
+            self.start_wake()
 
     def paint_title(self):
         hue = TITLE_HUE.get(self.office.manager_name) or globals()["hue"](self.office.manager_name)
@@ -547,8 +602,16 @@ class OfficeApp(App):
             (f"   session #{self.office.room.session_id} · open {el // 60}m{el % 60:02d}s", "#5a5a5a")))
         if self.frame % 10 == 1:
             self.update_panel()
+        if self.voice_state != "off" or self.speaker.speaking or self.frame % 10 == 0:
+            self.query_one("#mic", MicButton).refresh()
         busy = self.query_one("#busy", Static)
-        if self.busy_text:
+        if self.voice_state in ("listening", "starting") and self.listener:
+            busy.update(Text.assemble(("● ", "bold #ff5f5f"), ("listening… ", "bold #ff8787"),
+                                      ("talk, then pause to send · Ctrl+T sends now · esc cancels", "#6c6c6c")))
+        elif time.time() < self.wake_until:
+            busy.update(Text.assemble(("● ", "bold #87d787"), ("yes? ", "bold #87d787"),
+                                      ("say your request", "#6c6c6c")))
+        elif self.busy_text:
             t = Text.assemble((SPIN[self.frame % len(SPIN)] + " ", "#d97757"))
             working = [(n, c) for n, c in self.cards.items() if c.state == "working"]
             if self.manager_state == "working":
@@ -660,6 +723,7 @@ class OfficeApp(App):
         feed = self.query_one("#feed", VerticalScroll)
         feed.mount(make_msg(speaker, text, kind))
         feed.scroll_end(animate=False)
+        self.speak_reply(speaker, text, kind)
 
     def add_output(self, path, agent, lines):
         item = ListItem(Label(Text.assemble((str(path).rsplit('/', 1)[-1], HUE.get(agent, "")),
@@ -761,6 +825,7 @@ class OfficeApp(App):
             line = "/" + menu.get_option_at_index(menu.highlighted).id
         self.close_menu()
         event.input.value = ""
+        self.voice_turn = self.voice_draft = False
         if disco.is_trigger(line):
             return self.party()
         if line:
@@ -867,10 +932,10 @@ class OfficeApp(App):
         prompt.focus()
         self.send("/" + event.option.id)
 
-    def send(self, line: str, echo: bool = True, shown: str | None = None):
+    def send(self, line: str, echo: bool = True, shown: str | None = None, kind: str = ""):
         if echo:
             shown = shown or line
-            self.add_msg("you", shown, "")
+            self.add_msg("you", shown, kind)
             if not self.history or self.history[-1] != shown:
                 self.history.append(shown)
         self.hist_pos = None
@@ -971,6 +1036,10 @@ class OfficeApp(App):
     def action_stop(self):
         if self.query_one("#cmds").has_class("open"):
             return self.close_menu()
+        if self.listener and self.listener.running:
+            return self.cancel_listening()
+        if self.speaker.speaking:
+            return self.speaker.stop()
         if self._running():
             self.workers.cancel_group(self, "office")
             self.office.room.post("system", "note", "stopped by the user")
@@ -993,6 +1062,184 @@ class OfficeApp(App):
     def action_quit_now(self):
         self.office.shutdown()
         self.exit()
+
+    def on_unmount(self):
+        self.speaker.stop()
+        for lst in (self.listener, self.waker):
+            if lst:
+                lst.cancel()
+
+    # ---- voice ("Jarvis") ----
+    def action_voice(self):
+        """Ctrl+T / the mic: start listening; pressed again while listening, send what was heard."""
+        if self.listener and self.listener.running:
+            self.voice_state = "starting"     # until the final words arrive
+            return self.listener.finish()
+        if self.voice_state == "starting":
+            return
+        self.speaker.stop()
+        self.wake_until = 0.0
+        if self.waker:                         # one listener at a time; the wake word resumes after
+            self.waker.cancel()
+        self.voice_state = "starting"
+        self.listener = voice.Listener(lambda ev: self._from_voice(ev, "ptt"), locale=self.voice_cfg["locale"])
+        self._start_listener(self.listener)
+
+    @work(thread=True, group="voice")
+    def _start_listener(self, listener: "voice.Listener"):
+        err = listener.start()                 # builds bin/listen the first time (a few seconds)
+        if err:
+            self.call_from_thread(self._voice_failed, listener, err)
+
+    def _voice_failed(self, listener, err: str):
+        if listener is self.listener:
+            self.listener, self.voice_state = None, ("wake" if self.waker else "off")
+        elif listener is self.waker:
+            self.waker = None
+            self.voice_state = "off" if not self.listener else self.voice_state
+        self.add_msg("system", err, "error")
+
+    def _from_voice(self, ev: dict, src: str):
+        try:
+            self.call_from_thread(self.on_voice, ev, src)
+        except Exception:                     # the app is closing
+            pass
+
+    def on_voice(self, ev: dict, src: str):
+        t = ev.get("type")
+        if t == "level":
+            self.mic_level = float(ev.get("v", 0))
+            return
+        if t in ("needs-model", "error"):
+            msg = NEEDS_MODEL if t == "needs-model" else "Voice: " + ev.get("message", "something went wrong")
+            if src == "wake":
+                self.voice_cfg["wake"] = False         # don't retry until /voice wake on
+                msg += "\nThe wake word is paused."
+            return self.add_msg("system", msg, "error")
+        if src == "ptt":
+            return self._ptt_event(t, ev)
+        return self._wake_event(t, ev)
+
+    def _ptt_event(self, t: str, ev: dict):
+        prompt = self.query_one("#prompt", Input)
+        if t == "ready":
+            self.voice_state = "listening"
+        elif t == "partial":
+            self.voice_draft = True
+            prompt.value = ev.get("text", "")
+            prompt.cursor_position = len(prompt.value)
+        elif t == "final":
+            text = ev.get("text", "").strip()
+            if self.voice_draft:
+                prompt.value = ""
+            self.voice_draft = False
+            if text:
+                self.voice_send(text)
+            else:
+                self.notify("Didn't catch anything.", timeout=2)
+        elif t == "exit":
+            self.listener = None
+            self.mic_level = 0.0
+            self.voice_state = "wake" if self.waker and self.waker.running else "off"
+            if self.voice_cfg["wake"] and not (self.waker and self.waker.running):
+                self.start_wake()
+
+    def _wake_event(self, t: str, ev: dict):
+        prompt = self.query_one("#prompt", Input)
+        text = ev.get("text", "").strip()
+        if t == "ready":
+            if not self.listener:
+                self.voice_state = "wake"
+        elif t == "partial":
+            req = voice.after_wake(text)
+            if req is None and time.time() < self.wake_until:
+                req = text
+            if req is not None and (self.voice_draft or not prompt.value):
+                self.speaker.stop()
+                self.voice_draft = True
+                prompt.value = req
+                prompt.cursor_position = len(req)
+        elif t == "final":
+            req = voice.after_wake(text)
+            if req is None and time.time() < self.wake_until:
+                req = text
+            if req is None:
+                return
+            if self.speaker.speaking and not re.match(r"\W*(hey\W+)?jarvis", text, re.I):
+                return                          # that was the office's own voice
+            if self.voice_draft:
+                prompt.value = ""
+                self.voice_draft = False
+            self.speaker.stop()
+            if not req.strip(" .,!?"):
+                self.wake_until = time.time() + 8
+                return
+            self.wake_until = 0.0
+            if req.strip(" .,!?").lower() in ("stop", "quiet", "be quiet", "shut up", "never mind", "cancel"):
+                return
+            self.voice_send(req)
+        elif t == "exit":
+            self.waker = None
+            if not self.listener:
+                self.voice_state = "off"
+
+    def start_wake(self):
+        if self.waker and self.waker.running:
+            return
+        self.waker = voice.Listener(lambda ev: self._from_voice(ev, "wake"), continuous=True,
+                                    locale=self.voice_cfg["locale"])
+        self._start_listener(self.waker)
+
+    def cancel_listening(self):
+        if self.listener:
+            self.listener.cancel()
+        if self.voice_draft:
+            self.query_one("#prompt", Input).value = ""
+            self.voice_draft = False
+        self.notify("Stopped listening.", timeout=2)
+
+    def apply_voice_settings(self):
+        """/voice changed a setting: use it now."""
+        self.voice_cfg = voice_settings(self.office)
+        self.speaker.voice = self.voice_cfg["voice"]
+        if self.voice_cfg["wake"]:
+            if not self.listener:
+                self.start_wake()
+        elif self.waker:
+            self.waker.cancel()
+            self.waker = None
+            if not self.listener:
+                self.voice_state = "off"
+
+    def voice_send(self, text: str):
+        """Send what was heard, as if typed. "at Claude, …" becomes @claude."""
+        text = text.strip()
+        m = re.match(r"(?:at|@)\s*([A-Za-z][\w-]*)(?=[\s,:]|$)[\s,:]*(.*)", text, re.S | re.I)
+        if m and m.group(1).lower() in AGENTS:
+            text = f"@{m.group(1).lower()} {m.group(2)}".strip()
+        if disco.is_trigger(text.strip(" .!?")):
+            return self.party()
+        self.voice_turn = True
+        self.send(self.expand_pasted(text), shown=text, kind="spoken")
+
+    SAY_NAME = {"gpt": "G P T", "fm": "F M", "ollama": "Ollama"}
+
+    def speak_reply(self, speaker: str, text: str, kind: str):
+        """Read an answer aloud: replies to spoken requests (or every reply, per /voice replies)."""
+        mode = self.voice_cfg["replies"]
+        if mode == "off" or (mode == "voice" and not self.voice_turn) or not self.speaker.available:
+            return
+        head = kind.split(" · ")[0]
+        if speaker == "manager" and head in ("final", "quick"):
+            self.speaker.say(voice.speakable(text))
+        elif speaker in AGENTS and head in ("direct", "equal"):
+            name = self.SAY_NAME.get(speaker, speaker.capitalize())
+            self.speaker.say(f"{name}: " + voice.speakable(text, 350))
+        elif speaker == "system" and kind == "council · vote":
+            m = re.search(r"Council decision: (\w+)", text)
+            if m:
+                self.speaker.say(f"The council chose {self.SAY_NAME.get(m.group(1), m.group(1).capitalize())}'s "
+                                 "strategy. Everyone's working on it now.")
 
 
 if __name__ == "__main__":

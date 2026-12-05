@@ -47,15 +47,20 @@ Type a request. The office has three **modes**. Switch with `/mode`, or click th
 
 **Attach files** by dragging them into the prompt or typing `@path/to/file`. **Paste a picture** with **Ctrl+V**: a screenshot (Cmd+Ctrl+Shift+4) or a copied image shows up as `[image 1]` and goes with your message. Claude, GPT, Gemini and Ollama vision models (gemma4) see it directly; models that can't see images say so. PDFs, Word/RTF/HTML, text and images all work. Small files go into the prompt; long ones are saved as text and agents read them with their own tools, so the manager isn't sent the whole document.
 
+**Talk to it** ("Jarvis" mode). Press **Ctrl+T** (or click the ◉ mic left of the prompt) and speak. Your words appear in the prompt as you talk; pause and it sends (Ctrl+T again sends at once, Esc cancels). The answer is read aloud in a British butler voice (macOS's Daniel), minus code, tables and links. With `/voice wake on` the mic stays open and you can just say **"Jarvis, …"**, or "Jarvis" and then your request; "at GPT, …" becomes `@gpt`. Esc (or "Jarvis, stop") hushes a reply mid-sentence.
+
+Speech becomes text **on your Mac**, with Apple's on-device speech model (`bin/listen`, built from `tools/listen.swift` the first time you talk). Only the text goes to the AIs, exactly as if you'd typed it. The first time, run `/voice setup` to let macOS download the English model, and allow your terminal to use the microphone when macOS asks. `/voice` shows the settings: replies `on` (only to spoken requests, the default), `always` or `off`; `/voice voice Serena` to change the voice; `/voice voices` lists them.
+
 Text you select in the prompt box goes on the clipboard right away, because iTerm keeps Cmd+C for itself and never passes it to the app. Elsewhere, Option-drag selects as usual.
 
-Keys: **↑↓** earlier prompts · **Ctrl+V** paste a picture or text · **Ctrl+G** write a long prompt in `$EDITOR` · **Ctrl+Y** copy the last answer · **Esc** stop · **Ctrl+E** save minutes and quit · **Ctrl+Q** quit · **Ctrl+B** side panel · **Ctrl+L** clear the feed. Long runs end with a macOS notification.
+Keys: **↑↓** earlier prompts · **Ctrl+T** talk · **Ctrl+V** paste a picture or text · **Ctrl+G** write a long prompt in `$EDITOR` · **Ctrl+Y** copy the last answer · **Esc** stop · **Ctrl+E** save minutes and quit · **Ctrl+Q** quit · **Ctrl+B** side panel · **Ctrl+L** clear the feed. Long runs end with a macOS notification.
 
 | Command | Does |
 |---|---|
 | `/help [cmd]` | what the app does, how to use it, every command |
 | `/mode [manager\|equal\|council]` | who answers (saved; also a click on the mode in the header) |
 | `/usage [session\|today\|all]` | calls, time and tokens per agent, and how much of each subscription limit is left |
+| `/voice [setup\|wake on\|off\|replies …\|voice NAME\|test]` | talk to the office and hear it answer (above) |
 | `/copy [N\|code\|all]` | copy the last answer, the Nth, the newest file, or the whole session |
 | `/sessions`, `/resume N` | earlier conversations; pick one up again, manager memory included |
 | `/doctor` | check every CLI, login and setting |
@@ -152,6 +157,7 @@ Agents are **cloud** (claude, gemini, gpt, fm on `pcc`, Ollama `-cloud` models) 
 - `project.py`: projects and `.office.toml`, git worktrees, the sandboxed test runner.
 - `attach.py`: files in prompts. `room.py`: SQLite log of messages, tasks, calls and sessions (`office.db`, never committed).
 - `commands.py`: the command registry; both front ends send every typed line to `dispatch()`.
+- `voice.py` + `tools/listen.swift`: voice mode. The Swift helper wraps Apple's SpeechAnalyzer (on-device) and prints JSON lines; `voice.py` builds it, runs it, spots the wake word and reads replies with `say`.
 - `tui.py`: the Textual dashboard; `staff_ui.py`: the add-staff form. `mcp_server.py`: the MCP server. `privacy.py`: privacy tiers.
 - Memory: `/end` writes meeting minutes to your Obsidian vault, and the next session loads the newest ones.
 
