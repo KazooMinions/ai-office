@@ -47,9 +47,11 @@ Type a request. The office has three **modes**. Switch with `/mode`, or click th
 
 **Attach files** by dragging them into the prompt or typing `@path/to/file`. **Paste a picture** with **Ctrl+V**: a screenshot (Cmd+Ctrl+Shift+4) or a copied image shows up as `[image 1]` and goes with your message. Claude, GPT, Gemini and Ollama vision models (gemma4) see it directly; models that can't see images say so. PDFs, Word/RTF/HTML, text and images all work. Small files go into the prompt; long ones are saved as text and agents read them with their own tools, so the manager isn't sent the whole document.
 
-**Talk to it** ("Jarvis" mode). Press **Ctrl+T** (or click the ◉ mic left of the prompt) and speak. Your words appear in the prompt as you talk; pause and it sends (Ctrl+T again sends at once, Esc cancels). The answer is read aloud in a British butler voice (macOS's Daniel), minus code, tables and links. With `/voice wake on` the mic stays open and you can just say **"Jarvis, …"**, or "Jarvis" and then your request; "at GPT, …" becomes `@gpt`. Esc (or "Jarvis, stop") hushes a reply mid-sentence.
+**Talk to it** ("Jarvis" mode). Press **Ctrl+T** (or click the microphone at the left of the prompt) and speak. A golden wireframe orb opens over the office and pulses with your voice; it stays while the office works and while it reads the answer aloud, then fades (any key closes it, `/voice orb off` turns it off). Your words appear in the prompt as you talk; pause and it sends (Ctrl+T again sends at once, Esc cancels). The answer is read aloud in a British butler voice (macOS's Daniel), minus code, tables and links. With `/voice wake on` the mic stays open and you can just say **"Jarvis, …"**, or "Jarvis" and then your request; "at GPT, …" becomes `@gpt`. Esc (or "Jarvis, stop") hushes a reply mid-sentence.
 
 Speech becomes text **on your Mac**, with Apple's on-device speech model (`bin/listen`, built from `tools/listen.swift` the first time you talk). Only the text goes to the AIs, exactly as if you'd typed it. The first time, run `/voice setup` to let macOS download the English model, and allow your terminal to use the microphone when macOS asks. `/voice` shows the settings: replies `on` (only to spoken requests, the default), `always` or `off`; `/voice voice Serena` to change the voice; `/voice voices` lists them.
+
+**Your vault in the office.** The orb is your Obsidian vault: every note is a node and every `[[link]]` a filament, and the notes a request uses light up with their names (private notes stay nameless). Type `[[` in the prompt to pick a note; it goes along with your message. Asking about "my notes" or "my vault" brings the best-matching notes automatically. Private notes can be attached too, but then only local seats answer. `/vault` shows what's in it, `/vault search …` finds notes (on your Mac), `/vault open …` opens one in Obsidian, and `/vault orb` just shows the orb.
 
 Text you select in the prompt box goes on the clipboard right away, because iTerm keeps Cmd+C for itself and never passes it to the app. Elsewhere, Option-drag selects as usual.
 
@@ -61,6 +63,7 @@ Keys: **↑↓** earlier prompts · **Ctrl+T** talk · **Ctrl+V** paste a pictur
 | `/mode [manager\|equal\|council]` | who answers (saved; also a click on the mode in the header) |
 | `/usage [session\|today\|all]` | calls, time and tokens per agent, and how much of each subscription limit is left |
 | `/voice [setup\|wake on\|off\|replies …\|voice NAME\|test]` | talk to the office and hear it answer (above) |
+| `/vault [search\|open\|orb]` | your Obsidian vault; `[[Note]]` in a message attaches one |
 | `/copy [N\|code\|all]` | copy the last answer, the Nth, the newest file, or the whole session |
 | `/sessions`, `/resume N` | earlier conversations; pick one up again, manager memory included |
 | `/doctor` | check every CLI, login and setting |
@@ -158,6 +161,7 @@ Agents are **cloud** (claude, gemini, gpt, fm on `pcc`, Ollama `-cloud` models) 
 - `attach.py`: files in prompts. `room.py`: SQLite log of messages, tasks, calls and sessions (`office.db`, never committed).
 - `commands.py`: the command registry; both front ends send every typed line to `dispatch()`.
 - `voice.py` + `tools/listen.swift`: voice mode. The Swift helper wraps Apple's SpeechAnalyzer (on-device) and prints JSON lines; `voice.py` builds it, runs it, spots the wake word and reads replies with `say`.
+- `vault.py`: notes, links and search over your Obsidian vault. `orb.py`: the orb, drawn in braille dots from the vault's graph.
 - `tui.py`: the Textual dashboard; `staff_ui.py`: the add-staff form. `mcp_server.py`: the MCP server. `privacy.py`: privacy tiers.
 - Memory: `/end` writes meeting minutes to your Obsidian vault, and the next session loads the newest ones.
 

@@ -29,6 +29,9 @@ PRIVATE.parent.mkdir(parents=True)
 PRIVATE.write_text("---\ntype: note\n---\nThe test rocket launch code is alpha bravo charlie delta echo foxtrot.\n")
 TAGGED = TMP / "vault" / "Tagged.md"
 TAGGED.write_text("---\ntags: [money, private]\n---\nThis tagged note holds a very private sentence about savings.\n")
+(TMP / "vault" / "Lagrange Points.md").write_text("L4 and L5 sit 60 degrees ahead of and behind the "
+                                                 "smaller body. See [[Orbits]].\n")
+(TMP / "vault" / "Orbits.md").write_text("Notes on orbits: [[Lagrange Points]], [[Secret Note]], [[Nowhere]].\n")
 config.PRIVATE_PATHS = [str(PRIVATE)]
 config.PRIVATE_SCAN_DIRS = [str(TMP / "vault")]
 SNAKE = "`snake.py`\n```python\n" + "\n".join(f"line_{i} = {i}" for i in range(30)) + "\n```"
@@ -480,6 +483,35 @@ def test_voice():
         print("  (voice: speech model not installed, skipped the real transcription check)")
 
 
+def test_vault_and_orb():
+    import orb
+    import vault
+    from privacy import Privacy
+    p = Privacy()
+    names = [n.name for n in vault.notes(p)]
+    assert {"Lagrange Points", "Orbits", "Secret Note"} <= set(names), names
+    assert vault.find("lagrange points", p).name == "Lagrange Points"
+    assert [n.name for n in vault.complete("lag", p)] == ["Lagrange Points"]
+    assert [n.name for n in vault.linked("see [[Orbits]] and [[nope]]", p)] == ["Orbits"]
+    assert vault.for_request("what do my notes say about L4 and L5?", p)[0].name == "Lagrange Points"
+    assert vault.for_request("what is L4?", p) == [], "only [[links]] or 'my notes' bring notes along"
+    secret = vault.find("Secret Note", p)
+    assert secret.private and "not shown" in vault.snippet(secret, "rocket")
+    names, edges, private = vault.graph(p)
+    assert (names.index("Lagrange Points"), names.index("Orbits")) in edges or \
+           (names.index("Orbits"), names.index("Lagrange Points")) in edges
+    assert names.index("Secret Note") in private
+    o = orb.Orb(names, edges, private)
+    for state in ("idle", "listening", "thinking", "speaking"):
+        g = o.frame(1.3, 90, 30, state, 0.7, {"Lagrange Points"})
+        assert len(g) == 30 and all(len(r) == 90 for r in g)
+    flat = "".join(ch for r in g for ch in (c for c, _ in r))
+    assert "Lagrange Points" in flat, "the lit note gets its name"
+    assert "Rocket" not in flat and "launch code" not in flat
+    assert any("⠀" < ch <= "⣿" for ch in flat), "braille dots"
+    assert len(orb.Orb([], []).frame(0, 40, 12)) == 12, "works without a vault"
+
+
 async def test_tui():
     import state as st
     import tui
@@ -664,8 +696,10 @@ async def test_tui():
         real_listener, voice.Listener = voice.Listener, FakeListener
         app.speaker = FakeSpeaker()
         prompt = app.query_one("#prompt", Input)
+        import orb
         await pilot.press("ctrl+t")
         await pilot.pause(0.3)
+        assert isinstance(app.screen, orb.JarvisScreen), "talking opens the orb"
         ptt = app.listener
         assert ptt and ptt.running and not ptt.continuous and app.voice_state == "starting"
         app.on_voice({"type": "ready"}, "ptt")
@@ -674,9 +708,11 @@ async def test_tui():
         app.on_voice({"type": "partial", "text": "what is the"}, "ptt")
         assert prompt.value == "what is the", "you see the words as they're heard"
         await pilot.pause(0.15)
-        assert "listening" in str(app.query_one("#busy").render())
-        if os.environ.get("VOICE_SHOT"):
-            app.save_screenshot(os.environ["VOICE_SHOT"])
+        assert "listening" in str(app.q("#busy").render())
+        await pilot.pause(0.3)
+        if os.environ.get("ORB_SHOT"):
+            app.save_screenshot(os.environ["ORB_SHOT"])
+        assert app.orb_info()["label"] == "LISTENING" and app.orb_info()["caption"] == "what is the"
         await pilot.press("ctrl+t")                            # again: send now
         assert getattr(ptt, "finished", False)
         app.on_voice({"type": "final", "text": "What is the answer?"}, "ptt")
@@ -688,8 +724,13 @@ async def test_tui():
             if not app.office.busy and app.speaker.said:
                 break
         assert app.speaker.said == ["claude result."], app.speaker.said     # the manager's quick answer
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if not isinstance(app.screen, orb.JarvisScreen):
+                break
+        assert not isinstance(app.screen, orb.JarvisScreen), "the orb goes away when it's done"
         con = Console(record=True, width=200, file=open("/dev/null", "w"))
-        for w in app.query(".msg.you"):
+        for w in app.main.query(".msg.you"):
             con.print(getattr(w, "content", ""))
         assert "spoken" in con.export_text(), "spoken requests are marked"
         # a typed request is not read aloud
@@ -705,7 +746,10 @@ async def test_tui():
         await pilot.pause(0.2)
         app.on_voice({"type": "partial", "text": "never mind"}, "ptt")
         await pilot.press("escape")
+        await pilot.pause(0.2)
         assert not app.listener.running and prompt.value == ""
+        assert not isinstance(app.screen, orb.JarvisScreen), "Esc cancels and closes the orb"
+        assert app.office.room.history()[-1] != "never mind"
         app.on_voice({"type": "exit", "code": 15}, "ptt")
         # wake word: "/voice wake on", then "Jarvis" … "at GPT, say hi" → @gpt, answered aloud
         await pilot.press(*"/voice wake on", "enter")
@@ -718,6 +762,8 @@ async def test_tui():
         app.on_voice({"type": "final", "text": "the weather is nice today"}, "wake")
         app.on_voice({"type": "final", "text": "Jarvis."}, "wake")
         assert app.wake_until > time.time(), "the wake word alone waits for the request"
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, orb.JarvisScreen) and app.orb_info()["label"] == "YES?"
         app.on_voice({"type": "partial", "text": "at GPT say"}, "wake")
         assert prompt.value == "at GPT say"
         app.on_voice({"type": "final", "text": "At GPT, say hi."}, "wake")
@@ -728,6 +774,32 @@ async def test_tui():
                 break
         assert app.speaker.said[-1].startswith("G P T: gpt result"), app.speaker.said[-1:]
         assert "say hi" in LAST["gpt"]
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if not isinstance(app.screen, orb.JarvisScreen):
+                break
+        # the vault: [[ opens a note picker, Tab completes, the note goes along; the orb lights it
+        await pilot.press(*"explain [[lag")
+        await pilot.pause(0.2)
+        menu = app.q("#cmds", OptionList)
+        assert menu.has_class("open") and app.menu_kind == "note"
+        await pilot.press("tab")
+        assert prompt.value == "explain [[Lagrange Points]] ", prompt.value
+        await pilot.press(*"please", "enter")
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if not app.office.busy:
+                break
+        assert app.orb_highlight == {"Lagrange Points"}
+        assert "60 degrees ahead" in LAST["claude"] or any("60 degrees ahead" in v for v in LAST.values())
+        await pilot.press(*"/vault orb", "enter")
+        await pilot.pause(0.5)
+        assert isinstance(app.screen, orb.JarvisScreen) and "notes" in app.orb_info()["label"]
+        if os.environ.get("VAULT_SHOT"):
+            app.save_screenshot(os.environ["VAULT_SHOT"])
+        await pilot.press("x")
+        await pilot.pause(0.2)
+        assert not isinstance(app.screen, orb.JarvisScreen)
         await pilot.press(*"/voice wake off", "enter")
         await pilot.pause(0.3)
         assert not waker.running and app.waker is None and st.load()["voice"]["wake"] is False
@@ -748,6 +820,7 @@ async def test_tui():
 if __name__ == "__main__":
     test_parse()
     test_voice()
+    test_vault_and_orb()
     asyncio.run(test_flow())
     asyncio.run(test_write())
     asyncio.run(test_headless_and_mcp())

@@ -203,7 +203,7 @@ try:                                  # the dashboard overlay (Textual is option
             self.styles.background = (Color.parse(light).with_alpha(0.22) if light
                                       else Color(0, 0, 0, 0.55))
             try:
-                self.app.query_one("#banner").styles.color = (PARTY[int(t * FPS) // 2 % len(PARTY)]
+                self.app.screen_stack[0].query_one("#banner").styles.color = (PARTY[int(t * FPS) // 2 % len(PARTY)]
                                                               if light else "#5a5a5a")
             except Exception:
                 pass

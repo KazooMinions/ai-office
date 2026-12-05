@@ -111,15 +111,18 @@ def which(name: str, agent=None) -> str | None:
 def render(key: str, working: bool = False, frame: int = 0, dim: bool = False) -> Text:
     idle, busy, colors = ART[key]
     rows = busy if working and frame % 2 else idle
+    return paint(rows, {c: ("#4a4a4a" if dim else v) for c, v in colors.items()})
+
+
+def paint(rows: list[str], colors: dict[str, str], height: int = ROWS) -> Text:
+    """Pixel rows (palette letters, "." empty) → half-block text, two pixels per cell."""
     width = max(len(r) for r in rows)
-    grid = [list(r.ljust(width, ".")) for r in rows] + [["."] * width] * (ROWS - len(rows))
+    grid = [list(r.ljust(width, ".")) for r in rows] + [["."] * width] * (height - len(rows))
 
     def col(c):
-        if c == ".":
-            return None
-        return "#4a4a4a" if dim else colors[c]
+        return None if c == "." else colors[c]
     t = Text(no_wrap=True)
-    for y in range(0, ROWS, 2):
+    for y in range(0, height, 2):
         if y:
             t.append("\n")
         for top, bottom in zip(grid[y], grid[y + 1]):

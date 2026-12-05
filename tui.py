@@ -31,6 +31,8 @@ import state as st
 import config
 import disco
 import mascots
+import orb as orb_mod
+import vault
 import voice
 from adapters import AGENTS, LIMITS
 from commands import NEEDS_MODEL, REGISTRY, dispatch, is_long, voice_settings
@@ -149,14 +151,14 @@ class StaffHeading(Static):
     ALLOW_SELECT = False
 
     def render(self) -> Text:
-        open_ = self.app.query_one("#staff-menu").display
+        open_ = self.screen.query_one("#staff-menu").display
         return Text.assemble(("STAFF ", "bold #6c6c6c"), ("▴" if open_ else "▾", "bold #8a8a8a"))
 
     def on_click(self):
-        menu = self.app.query_one("#staff-menu")
+        menu = self.screen.query_one("#staff-menu")
         menu.display = not menu.display
         self.refresh()
-        self.app.query_one("#prompt").focus()
+        self.screen.query_one("#prompt").focus()
 
 
 class StaffMenu(Static):
@@ -171,7 +173,7 @@ class StaffMenu(Static):
     def on_click(self):
         self.app.set_mascots(not self.app.show_mascots)
         self.refresh()
-        self.app.query_one("#prompt").focus()
+        self.screen.query_one("#prompt").focus()
 
 
 class AddButton(Static):
@@ -203,8 +205,8 @@ class StatusLine(Static):
         app.notify({"manager": "Manager mode: only the manager answers you.",
                     "equal": "Equal mode: every seat answers on its own.",
                     "council": "Council mode: opinions, a vote, then everyone works."}[nxt], timeout=3)
-        app.query_one(Seat).refresh()
-        app.query_one("#prompt").focus()
+        self.screen.query_one(Seat).refresh()
+        self.screen.query_one("#prompt").focus()
 
 
 class Seat(Static):
@@ -235,29 +237,46 @@ class Seat(Static):
 
 
 class MicButton(Static):
-    """◉ left of the prompt: click (or Ctrl+T) to talk. Shows a level meter while listening,
-    a green dot while the wake word is armed, and ♪ while a reply is read aloud."""
+    """The microphone, far left of the prompt: click it (or Ctrl+T) to talk. Grey at rest, red with
+    a level meter while it listens, gold while "Jarvis" can hear you, blue while it reads aloud."""
     ALLOW_SELECT = False
+    MIC = ["..ooo..",           # capsule
+           "..ogo..",
+           "s.ooo.s",           # holder
+           ".sssss.",
+           "...s...",           # stand
+           "..sss.."]
     LEVELS = " ▁▂▃▄▅▆▇█"
 
     def render(self) -> Text:
         app = self.app
+        lit, meter = "#8a8a8a", ""
         if app.voice_state == "listening":
-            lv = app.mic_level
-            bars = "".join(self.LEVELS[max(0, min(8, int(lv * 8 * (0.6 + 0.4 * ((app.frame + i) % 3) / 2))))]
-                           for i in range(3))
-            return Text.assemble(("●", "bold #ff5f5f" if app.frame % 8 < 5 else "#8a2f2f"), (" " + bars, "#ff8787"))
-        if app.voice_state == "starting":
-            return Text(SPIN[app.frame % len(SPIN)] + " mic", style="#d97757")
-        if app.speaker.speaking:
-            return Text("♪ " + "♫♪"[app.frame // 3 % 2] + "  ", style="bold #5fafff")
-        if app.voice_state == "wake":
-            return Text.assemble(("◉", "bold #87d787"), (" ^T", "#5a5a5a"))
-        return Text.assemble(("◉", "#8a8a8a"), (" ^T", "#5a5a5a"))
+            lit = "#ff5f5f" if app.frame % 8 < 5 else "#c04040"
+            meter = "#ff8787"
+        elif app.voice_state == "starting":
+            lit = "#d97757"
+        elif app.speaker.speaking:
+            lit, meter = "#5fafff", "#5fafff"
+        elif app.voice_state == "wake":
+            lit = "#ffb030"
+        mic = mascots.paint(self.MIC, {"o": lit, "g": "#2a2a2a", "s": "#6c6c6c"})
+        out = Text(no_wrap=True)
+        level = app.mic_level if app.voice_state == "listening" else (
+            0.35 + 0.3 * ((app.frame // 2) % 3) / 2 if app.speaker.speaking else 0.0)
+        for row, line in enumerate(mic.split("\n")):
+            if row:
+                out.append("\n")
+            out.append(" ")
+            out.append_text(line)
+            if meter:                         # a vertical meter beside the mic, 3 rows tall
+                fill = max(0.0, min(1.0, level * 3 - (2 - row)))
+                out.append(" " + self.LEVELS[int(fill * 8)], style=meter)
+        return out
 
     def on_click(self):
         self.app.action_voice()
-        self.app.query_one("#prompt").focus()
+        self.app.q("#prompt").focus()
 
 
 class PromptInput(Input):
@@ -354,6 +373,12 @@ class Sink:
     def hush(self):
         self.app.speaker.stop()
 
+    def vault_used(self, names):
+        self.app.orb_highlight = set(names)
+
+    def orb(self):
+        self.app.open_orb(showcase=True)
+
 
 def make_msg(speaker: str, text: str, kind: str):
     hue = HUE.get(speaker, "#8a8a8a")
@@ -414,9 +439,8 @@ class OfficeApp(App):
     .msg.you { background: #1f1f1f; }
     .fold { padding: 0; }
     #inputrow { height: auto; }
-    #mic { width: 7; height: 3; margin: 0 0 0 1; border: tall #3a3a3a; background: #161616;
-           content-align: center middle; }
-    #mic:hover { border: tall #d97757; }
+    #mic { width: 11; height: 3; margin: 0 0 0 1; background: #161616; }
+    #mic:hover { background: #2a1d16; }
     #prompt { width: 1fr; margin: 0 1; border: tall #3a3a3a; background: #161616; }
     #cmds { display: none; max-height: 14; margin: 0 1; background: #1a1a1a; border: round #3a3a3a; }
     #cmds.open { display: block; }
@@ -464,6 +488,22 @@ class OfficeApp(App):
         self.voice_turn = False             # the request being answered was spoken
         self.wake_until = 0.0               # "Jarvis" said alone: the next phrase is the request
         self.voice_draft = False            # the prompt holds words being heard
+        self.heard = ""                     # words heard so far (the orb's caption)
+        self.spoken_request = ""
+        self.orb: orb_mod.Orb | None = None
+        self.orb_highlight: set[str] = set()   # vault notes the current request uses
+        self.orb_showcase = False           # /vault orb: stay open until a key
+        self.orb_idle_since: float | None = None
+        self.menu_kind = "cmd"              # the menu above the prompt: commands, or [[ notes
+
+    @property
+    def main(self):
+        """The dashboard screen, even while an overlay (the orb, the disco, a form) is on top.
+        App.query_one only searches the screen in front."""
+        return self.screen_stack[0]
+
+    def q(self, selector, expect_type=None):
+        return self.main.query_one(selector, expect_type) if expect_type else self.main.query_one(selector)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -499,7 +539,7 @@ class OfficeApp(App):
 
     def on_mount(self):
         self.set_interval(0.1, self.tick)
-        self.query_one("#prompt").focus()
+        self.q("#prompt").focus()
         n = len(load_minutes().split("\n### ")) if load_minutes() else 0
         online = ", ".join(self.office.roster) or "nobody"
         self.add_msg("system", f"Office open. Manager: {self.office.manager_name}. Staff online: {online}.\n"
@@ -526,13 +566,13 @@ class OfficeApp(App):
 
     def paint_title(self):
         hue = TITLE_HUE.get(self.office.manager_name) or globals()["hue"](self.office.manager_name)
-        self.query_one("#banner").styles.color = hue
-        self.query_one(Seat).styles.border = ("round", hue)
+        self.q("#banner").styles.color = hue
+        self.q(Seat).styles.border = ("round", hue)
 
     def on_resize(self, event):
-        self.query_one("#panel").display = event.size.width >= 150
-        self.query_one("#limits").display = event.size.width >= 140
-        self.query_one("#ctx").display = event.size.width >= 110
+        self.q("#panel").display = event.size.width >= 150
+        self.q("#limits").display = event.size.width >= 140
+        self.q("#ctx").display = event.size.width >= 110
 
     @work
     async def load_models(self):
@@ -560,12 +600,12 @@ class OfficeApp(App):
                 self.add_msg("system", f"{result} joined the staff ({a.tier}). Try @{result} hello, or drag "
                              f"it onto the manager seat." if a.can_manage else
                              f"{result} joined the staff ({a.tier}). Try @{result} hello.", "")
-            self.query_one("#prompt").focus()
+            self.q("#prompt").focus()
         self.push_screen(AddStaff(), done)
 
     def set_select_options(self, name: str):
         try:
-            sel = self.query_one(f"#sel-{name}", Select)
+            sel = self.q(f"#sel-{name}", Select)
         except NoMatches:                 # a new card still mounting, or one just removed
             if name in self.cards and name in AGENTS:
                 self.call_after_refresh(self.set_select_options, name)
@@ -595,16 +635,16 @@ class OfficeApp(App):
                 c.frame = self.frame
                 c.update_line()
         if self.manager_state == "working" or self.dragging:
-            self.query_one(Seat).refresh()
+            self.q(Seat).refresh()
         el = int(time.time() - self.started)
-        self.query_one("#info", Static).update(Text.assemble(
+        self.q("#info", Static).update(Text.assemble(
             (datetime.now().strftime("%a %d %b  %H:%M"), "#8a8a8a"),
             (f"   session #{self.office.room.session_id} · open {el // 60}m{el % 60:02d}s", "#5a5a5a")))
         if self.frame % 10 == 1:
             self.update_panel()
         if self.voice_state != "off" or self.speaker.speaking or self.frame % 10 == 0:
-            self.query_one("#mic", MicButton).refresh()
-        busy = self.query_one("#busy", Static)
+            self.q("#mic", MicButton).refresh()
+        busy = self.q("#busy", Static)
         if self.voice_state in ("listening", "starting") and self.listener:
             busy.update(Text.assemble(("● ", "bold #ff5f5f"), ("listening… ", "bold #ff8787"),
                                       ("talk, then pause to send · Ctrl+T sends now · esc cancels", "#6c6c6c")))
@@ -637,7 +677,7 @@ class OfficeApp(App):
         o = self.office
         home = str(config.WORKSPACE).replace(str(Path.home()), "~")
         p = o.privacy
-        self.query_one("#env", Static).update(Text.assemble(
+        self.q("#env", Static).update(Text.assemble(
             ("ENVIRONMENT\n", "bold #6c6c6c"),
             ("  ▭ workspace  ", "#6c6c6c"), (f"{home}\n", ""),
             ("  ▤ vault      ", "#6c6c6c"), (f"{config.VAULT_DIR.parent.name}/{config.VAULT_DIR.name}\n", ""),
@@ -662,7 +702,7 @@ class OfficeApp(App):
         use = o.room.usage(this_session=True)
         calls = sum(r["calls"] for r in use)
         tokens = sum((r["tin"] or 0) + (r["tout"] or 0) for r in use)
-        self.query_one("#ctx", Static).update(Text.assemble(
+        self.q("#ctx", Static).update(Text.assemble(
             ("CONTEXT ", "bold #6c6c6c"), (f"{frac:>3.0%} ", "#b0b0b0"),
             (bar(frac, 14), "#7c6cf0" if frac < 0.8 else "#ff8787"), "\n",
             (f"{used / 1000:.1f}k/" + (f"{window / 1e6:g}M" if window >= 1_000_000 else f"{window // 1000}k")
@@ -679,7 +719,7 @@ class OfficeApp(App):
             t.append(f"  {dot} ", style=col)
             t.append(f"{n:<7}", style=hue(n))
             t.append(f"{a.tier:<6}{a.binary.rsplit('/', 1)[-1]}\n", style="#6c6c6c")
-        self.query_one("#conn", Static).update(t)
+        self.q("#conn", Static).update(t)
 
     def set_mascots(self, on: bool):
         """The ✓ show mascots tick under STAFF ▾ (saved)."""
@@ -709,7 +749,7 @@ class OfficeApp(App):
         if "gemini" in self.office.roster:
             t.append("gemini ", style=hue("gemini"))
             t.append(self.gemini_quota or "checking…", style="#b0b0b0" if self.gemini_quota else "#5a5a5a")
-        self.query_one("#limits", Static).update(t)
+        self.q("#limits", Static).update(t)
 
     @work(exclusive=True, group="quota")
     async def refresh_quota(self):
@@ -720,7 +760,7 @@ class OfficeApp(App):
         self.update_limits()
 
     def add_msg(self, speaker, text, kind=""):
-        feed = self.query_one("#feed", VerticalScroll)
+        feed = self.q("#feed", VerticalScroll)
         feed.mount(make_msg(speaker, text, kind))
         feed.scroll_end(animate=False)
         self.speak_reply(speaker, text, kind)
@@ -729,7 +769,7 @@ class OfficeApp(App):
         item = ListItem(Label(Text.assemble((str(path).rsplit('/', 1)[-1], HUE.get(agent, "")),
                                             (f"  {lines} lines", "#5a5a5a"))))
         item.path = str(path)
-        self.query_one("#outs", ListView).insert(0, [item])
+        self.q("#outs", ListView).insert(0, [item])
 
     @on(ListView.Selected, "#outs")
     def open_output(self, event: ListView.Selected):
@@ -743,7 +783,7 @@ class OfficeApp(App):
             if state == "working" and self.manager_state != "working":
                 self.manager_since = time.time()
             self.manager_state, self.manager_detail = state, detail
-            self.query_one(Seat).refresh()
+            self.q(Seat).refresh()
         elif name in self.cards:
             card = self.cards[name]
             if state == "working" and card.state != "working":
@@ -752,13 +792,13 @@ class OfficeApp(App):
             card.update_line()
 
     def refresh_staff(self):
-        self.query_one(Seat).refresh()
+        self.q(Seat).refresh()
         for name in [n for n in self.cards if n not in AGENTS]:        # removed staff
             self.cards.pop(name).remove()
         for name in [n for n in AGENTS if n not in self.cards]:         # new staff
             card = AgentCard(name)
             self.cards[name] = card
-            self.query_one("#side").mount(card, before=self.query_one("#add-staff"))
+            self.q("#side").mount(card, before=self.q("#add-staff"))
             self.load_models_for(name)
         for name, card in self.cards.items():
             if not card.is_mounted or not card.children:
@@ -773,7 +813,7 @@ class OfficeApp(App):
     def drag_start(self, name):
         self.dragging = name
         self.cards[name].add_class("dragging")
-        self.query_one(Seat).refresh()
+        self.q(Seat).refresh()
 
     def _over_seat(self, x, y) -> bool:
         try:
@@ -787,11 +827,11 @@ class OfficeApp(App):
         return False
 
     def drag_hover(self, x, y):
-        self.query_one(Seat).set_class(self._over_seat(x, y), "hot")
+        self.q(Seat).set_class(self._over_seat(x, y), "hot")
 
     def drag_end(self, x, y):
         name, self.dragging = self.dragging, None
-        seat = self.query_one(Seat)
+        seat = self.q(Seat)
         seat.remove_class("hot")
         if name:
             self.cards[name].remove_class("dragging")
@@ -820,7 +860,10 @@ class OfficeApp(App):
     @on(Input.Submitted, "#prompt")
     def submitted(self, event: Input.Submitted):
         line = event.value.replace(" ⏎ ", "\n").strip()
-        menu = self.query_one("#cmds", OptionList)
+        menu = self.q("#cmds", OptionList)
+        if menu.has_class("open") and self.menu_kind == "note":
+            self.menu_complete()                 # Enter picks the note; Enter again sends
+            return
         if menu.has_class("open") and menu.highlighted is not None:
             line = "/" + menu.get_option_at_index(menu.highlighted).id
         self.close_menu()
@@ -844,7 +887,7 @@ class OfficeApp(App):
     def paste_clipboard(self, text: bool = True):
         """Ctrl+V: a picture or a file copied in Finder becomes [image N] / [file N] in the prompt
         (sent as an attachment); otherwise the clipboard's text is pasted."""
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         try:
             path = attach.clipboard_file(self.office.session_dir() / "attachments")
         except (OSError, subprocess.SubprocessError):
@@ -864,7 +907,7 @@ class OfficeApp(App):
 
     def add_attachment(self, path: Path):
         """Put [image N] / [file N] at the cursor; it becomes the attachment when sent."""
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         kind = "image" if path.suffix.lower() in attach.IMAGES else "file"
         token = f"[{kind} {len(self.pasted) + 1}]"
         self.pasted[token] = path
@@ -884,14 +927,27 @@ class OfficeApp(App):
             return
         dancers = [(n, hue(n)) for n in AGENTS if n in self.office.roster] or [("manager", hue("manager"))]
         self.push_screen(disco.DiscoScreen(dancers), lambda _: (self.paint_title(),
-                                                                self.query_one("#prompt").focus()))
+                                                                self.q("#prompt").focus()))
 
     # ---- slash-command menu: opens while you type the command word ----
     @on(Input.Changed, "#prompt")
     def typed(self, event: Input.Changed):
         v = event.value
         self.hist_pos = None
-        menu = self.query_one("#cmds", OptionList)
+        menu = self.q("#cmds", OptionList)
+        start = v.rfind("[[")
+        if start >= 0 and "]]" not in v[start:] and not self.voice_draft:
+            found = vault.complete(v[start + 2:], self.office.privacy)
+            if not found:
+                return self.close_menu()
+            menu.clear_options()
+            menu.add_options([Option(Text.assemble(("[[", "#6c6c6c"), (n.name, "bold #ffcf6a"), ("]]", "#6c6c6c"),
+                                                   ("   private: only local seats" if n.private else "", "#7a7a7a")),
+                                     id=n.name) for n in found])
+            menu.highlighted = 0
+            self.menu_kind = "note"
+            return menu.add_class("open")
+        self.menu_kind = "cmd"
         if not v.startswith("/") or " " in v:
             return self.close_menu()
         word = v[1:].lower()
@@ -906,28 +962,37 @@ class OfficeApp(App):
         menu.add_class("open")
 
     def close_menu(self):
-        self.query_one("#cmds", OptionList).remove_class("open")
+        self.q("#cmds", OptionList).remove_class("open")
 
     def menu_move(self, step: int) -> bool:
-        menu = self.query_one("#cmds", OptionList)
+        menu = self.q("#cmds", OptionList)
         if not menu.has_class("open") or not menu.option_count:
             return False
         menu.highlighted = ((menu.highlighted or 0) + step) % menu.option_count
         return True
 
     def menu_complete(self) -> bool:
-        menu = self.query_one("#cmds", OptionList)
+        menu = self.q("#cmds", OptionList)
         if not menu.has_class("open") or menu.highlighted is None:
             return False
-        prompt = self.query_one("#prompt", Input)
-        prompt.value = "/" + menu.get_option_at_index(menu.highlighted).id + " "
+        prompt = self.q("#prompt", Input)
+        picked = menu.get_option_at_index(menu.highlighted).id
+        if self.menu_kind == "note":
+            v = prompt.value
+            prompt.value = v[:v.rfind("[[")] + f"[[{picked}]] "
+            self.close_menu()
+        else:
+            prompt.value = "/" + picked + " "
         prompt.cursor_position = len(prompt.value)
         return True
 
     @on(OptionList.OptionSelected, "#cmds")
     def picked(self, event: OptionList.OptionSelected):
+        if self.menu_kind == "note":
+            self.menu_complete()
+            return self.q("#prompt").focus()
         self.close_menu()
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         prompt.value = ""
         prompt.focus()
         self.send("/" + event.option.id)
@@ -962,7 +1027,7 @@ class OfficeApp(App):
 
     # ---- prompt history (↑↓ when the command menu is closed) ----
     def history_move(self, step: int) -> bool:
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         if not self.history or (self.hist_pos is None and step > 0):
             return False
         if self.hist_pos is None:
@@ -1001,7 +1066,7 @@ class OfficeApp(App):
                 self.add_msg(sp, shown, f"round {r['round']}" if r["round"] else kind)
             elif kind == "error":
                 self.add_msg(sp, body, "error")
-        outs = self.query_one("#outs", ListView)
+        outs = self.q("#outs", ListView)
         outs.clear()
         for r in reversed(self.office.room.outputs()):
             self.add_output(r["path"], r["agent"], r["lines"])
@@ -1012,7 +1077,7 @@ class OfficeApp(App):
 
     def action_editor(self):
         """Ctrl+G: write a long prompt in $VISUAL / $EDITOR, then send it."""
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
         fd, path = tempfile.mkstemp(prefix="office-", suffix=".md")
         with os.fdopen(fd, "w") as f:
@@ -1034,7 +1099,7 @@ class OfficeApp(App):
         return any(w.group == "office" and w.is_running for w in self.workers)
 
     def action_stop(self):
-        if self.query_one("#cmds").has_class("open"):
+        if self.q("#cmds").has_class("open"):
             return self.close_menu()
         if self.listener and self.listener.running:
             return self.cancel_listening()
@@ -1046,10 +1111,10 @@ class OfficeApp(App):
             self.add_msg("system", "Stopped.", "")
 
     def action_clear(self):
-        self.query_one("#feed", VerticalScroll).remove_children()
+        self.q("#feed", VerticalScroll).remove_children()
 
     def action_panel(self):
-        panel = self.query_one("#panel")
+        panel = self.q("#panel")
         panel.display = not panel.display
 
     def action_end(self):
@@ -1082,8 +1147,10 @@ class OfficeApp(App):
         if self.waker:                         # one listener at a time; the wake word resumes after
             self.waker.cancel()
         self.voice_state = "starting"
+        self.heard = ""
         self.listener = voice.Listener(lambda ev: self._from_voice(ev, "ptt"), locale=self.voice_cfg["locale"])
         self._start_listener(self.listener)
+        self.open_orb()
 
     @work(thread=True, group="voice")
     def _start_listener(self, listener: "voice.Listener"):
@@ -1121,15 +1188,17 @@ class OfficeApp(App):
         return self._wake_event(t, ev)
 
     def _ptt_event(self, t: str, ev: dict):
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         if t == "ready":
             self.voice_state = "listening"
         elif t == "partial":
             self.voice_draft = True
-            prompt.value = ev.get("text", "")
+            self.heard = ev.get("text", "")
+            prompt.value = self.heard
             prompt.cursor_position = len(prompt.value)
         elif t == "final":
             text = ev.get("text", "").strip()
+            self.heard = text
             if self.voice_draft:
                 prompt.value = ""
             self.voice_draft = False
@@ -1145,7 +1214,7 @@ class OfficeApp(App):
                 self.start_wake()
 
     def _wake_event(self, t: str, ev: dict):
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.q("#prompt", Input)
         text = ev.get("text", "").strip()
         if t == "ready":
             if not self.listener:
@@ -1157,8 +1226,10 @@ class OfficeApp(App):
             if req is not None and (self.voice_draft or not prompt.value):
                 self.speaker.stop()
                 self.voice_draft = True
+                self.heard = req
                 prompt.value = req
                 prompt.cursor_position = len(req)
+                self.open_orb()
         elif t == "final":
             req = voice.after_wake(text)
             if req is None and time.time() < self.wake_until:
@@ -1173,6 +1244,8 @@ class OfficeApp(App):
             self.speaker.stop()
             if not req.strip(" .,!?"):
                 self.wake_until = time.time() + 8
+                self.heard = ""
+                self.open_orb()
                 return
             self.wake_until = 0.0
             if req.strip(" .,!?").lower() in ("stop", "quiet", "be quiet", "shut up", "never mind", "cancel"):
@@ -1194,7 +1267,7 @@ class OfficeApp(App):
         if self.listener:
             self.listener.cancel()
         if self.voice_draft:
-            self.query_one("#prompt", Input).value = ""
+            self.q("#prompt", Input).value = ""
             self.voice_draft = False
         self.notify("Stopped listening.", timeout=2)
 
@@ -1220,7 +1293,54 @@ class OfficeApp(App):
         if disco.is_trigger(text.strip(" .!?")):
             return self.party()
         self.voice_turn = True
+        self.spoken_request, self.orb_highlight = text, set()
         self.send(self.expand_pasted(text), shown=text, kind="spoken")
+
+    # ---- the orb ----
+    def open_orb(self, showcase: bool = False):
+        """Show the Jarvis orb over the office (unless /voice orb off, or another overlay is up)."""
+        if orb_mod.JarvisScreen is None or (not showcase and not self.voice_cfg.get("orb", True)):
+            return
+        if isinstance(self.screen, orb_mod.JarvisScreen):
+            self.orb_showcase = self.orb_showcase or showcase
+            return
+        if len(self.screen_stack) > 1:      # a form or the disco is open
+            return
+        if self.orb is None:
+            self.orb = orb_mod.Orb(*vault.graph(self.office.privacy))
+        self.orb_showcase, self.orb_idle_since = showcase, None
+        self.push_screen(orb_mod.JarvisScreen(self.orb, self.orb_info), lambda _: self._orb_closed())
+
+    def _orb_closed(self):
+        self.orb_showcase = False
+        self.q("#prompt").focus()
+
+    def orb_info(self) -> dict:
+        """What the orb shows now: called by JarvisScreen every frame."""
+        hl = self.orb_highlight
+        info = None
+        if self.listener and self.voice_state in ("listening", "starting"):
+            info = {"state": "listening", "level": self.mic_level, "label": "LISTENING",
+                    "caption": self.heard or "go ahead, I'm listening"}
+        elif time.time() < self.wake_until:
+            info = {"state": "listening", "level": self.mic_level, "label": "YES?", "caption": "say your request"}
+        elif self.speaker.speaking:
+            info = {"state": "speaking", "level": 0.5, "label": "SPEAKING", "caption": self.speaker.current}
+        elif self.voice_turn and self.office.busy:
+            who = self.office.manager_name if self.office.mode == "manager" else f"{self.office.mode} mode"
+            info = {"state": "thinking", "label": f"WORKING · {who}", "caption": self.spoken_request}
+        elif self.orb_showcase:
+            st_ = vault.stats(self.office.privacy)
+            name = st_["root"].name if st_["root"] else "no vault"
+            info = {"state": "idle", "label": f"{name.upper()} · {st_['notes']} notes · {st_['links']} links",
+                    "caption": "Ctrl+T to talk · any key to close"}
+        if info:
+            self.orb_idle_since = None
+            info["highlight"] = hl
+            return info
+        if self.orb_idle_since is None:
+            self.orb_idle_since = time.time()
+        return {"state": "idle", "label": "", "highlight": hl, "done": time.time() - self.orb_idle_since > 1.5}
 
     SAY_NAME = {"gpt": "G P T", "fm": "F M", "ollama": "Ollama"}
 

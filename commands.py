@@ -27,6 +27,7 @@ import attach
 import config
 import project
 import state as st
+import vault
 import voice
 from adapters import AGENTS, KINDS, LIMITS, AgentError, strengths
 
@@ -140,6 +141,13 @@ async def dispatch(office, line: str) -> str | None:
 def _attach(office, text: str):
     """Files named in the prompt (@path, or a path dragged into the terminal)."""
     paths = attach.find(text, office.project.root)
+    notes = vault.for_request(text, office.privacy)          # [[Note]], or "…my notes about X…"
+    paths += [n.path for n in notes if n.path not in paths]
+    if notes:
+        if hook := getattr(office.out, "vault_used", None):
+            hook([n.name for n in notes])
+        if not vault.linked(text, office.privacy):
+            office.out.show("system", "from your vault: " + ", ".join(n.name for n in notes), "")
     att = attach.expand(text, paths, office.session_dir() / "attachments", office.privacy)
     if att.files:
         office.out.show("system", "attached: " + ", ".join(a.label for a in att.files)
@@ -225,6 +233,8 @@ HOW TO
   Talk to it              Ctrl+T (or click ◉ left of the prompt) and speak; it sends when you
                           stop and reads the answer aloud. /voice wake on: say "Jarvis, …".
                           Speech is turned into text on this Mac. /voice for settings.
+  Use your vault          [[Note]] attaches a note from your Obsidian vault (type [[ to pick).
+                          Asking about "my notes" brings the best matches. /vault search, open, orb.
   Something broken?       /doctor checks every CLI, login and setting, and says how to fix it.
   Keys                    ↑↓ earlier prompts · Ctrl+G write a long prompt in your editor ·
                           Esc stop · Ctrl+T talk · Ctrl+Y copy answer · Ctrl+E save minutes &
@@ -561,7 +571,7 @@ async def _mode(office, args):
     office.out.show("system", f"Mode set to {office.mode} (saved).", "/mode")
 
 
-VOICE_DEFAULT = {"wake": False, "replies": "voice", "voice": voice.VOICE, "locale": "en-US"}
+VOICE_DEFAULT = {"wake": False, "replies": "voice", "voice": voice.VOICE, "locale": "en-US", "orb": True}
 NEEDS_MODEL = ("Voice needs Apple's on-device English speech model, which isn't on this Mac yet. "
                "Type /voice setup to download it (once; macOS keeps it, like dictation).")
 
@@ -577,7 +587,43 @@ def _voice_save(office, **changes):
         hook()
 
 
-@command("voice", "/voice [setup|wake on|off|replies on|always|off|voice NAME|voices|test]",
+@command("vault", "/vault [search WORDS|open NOTE|orb]", "Your Obsidian vault: [[Note]] attaches one; search, open, see it as an orb")
+async def _vault(office, args):
+    say = lambda text, tag="/vault": office.out.show("system", text, tag)
+    sub = args[0].lower() if args else ""
+    rest = " ".join(args[1:]).strip()
+    if not sub:
+        s = vault.stats(office.privacy)
+        if not s["root"]:
+            return say(f"No vault found at {config.VAULT_DIR.parent}. Set VAULT_DIR in config_local.py.", "error")
+        hubs = ", ".join(f"{n} ({d})" for n, d in s["hubs"]) or "none yet"
+        return say(f"VAULT  {s['root'].name} · {s['notes']} notes · {s['links']} links · {s['private']} private\n"
+                   f"  most linked   {hubs}\n"
+                   "  [[Note]] in a message attaches it (type [[ to pick one). Asking about \"my notes\" or\n"
+                   "  \"my vault\" attaches the best matches. Private notes go to local seats only.\n"
+                   "  /vault search WORDS · /vault open NOTE · /vault orb")
+    if sub in ("search", "find", "s"):
+        if not rest:
+            return say("Usage: /vault search WORDS", "error")
+        found = vault.search(rest, office.privacy, limit=8)
+        if not found:
+            return say(f"Nothing in the vault matches “{rest}”.")
+        return say("\n".join(f"[[{n.name}]]{'  🔒' if n.private else ''}\n   {vault.snippet(n, rest)}"
+                             for n, _ in found))
+    if sub == "open":
+        n = vault.find(rest, office.privacy) if rest else None
+        if not n:
+            return say("Usage: /vault open NOTE   (no such note)" if rest else "Usage: /vault open NOTE", "error")
+        vault.open_in_obsidian(n)
+        return say(f"Opening {n.name} in Obsidian.")
+    if sub == "orb":
+        if hook := getattr(office.out, "orb", None):
+            return hook()
+        return say("The orb lives in the dashboard (office).", "error")
+    say("Usage: /vault [search WORDS|open NOTE|orb]", "error")
+
+
+@command("voice", "/voice [setup|wake on|off|replies on|always|off|voice NAME|orb on|off|test]",
          "Talk to the office (Ctrl+T) and hear it answer; \"Jarvis, …\" wake word")
 async def _voice(office, args):
     cfg = voice_settings(office)
@@ -603,6 +649,7 @@ async def _voice(office, args):
                    f"  wake word     {'on: say \"Jarvis, …\" any time' if cfg['wake'] else 'off  (/voice wake on)'}\n"
                    f"  replies       {replies}  (/voice replies on|always|off)\n"
                    f"  voice         {cfg['voice']}  (/voice voice NAME · /voice voices · /voice test)\n"
+                   f"  orb           {'on' if cfg['orb'] else 'off'}  (/voice orb on|off · /vault orb to look at it)\n"
                    "Your voice is turned into text on this Mac; only the text goes to the AIs, as if typed.")
     if sub == "setup":
         info = await asyncio.to_thread(voice.check, cfg["locale"])
@@ -645,6 +692,10 @@ async def _voice(office, args):
             hook("Good evening. The office is listening. What shall we work on?")
             return say(f"Speaking as {cfg['voice']}…")
         return say("Voice works in the dashboard.", "error")
+    if sub == "orb":
+        on = (args[1].lower() if len(args) > 1 else "on") in ("on", "yes", "true", "1")
+        _voice_save(office, orb=on)
+        return say("The orb shows while you talk to the office." if on else "No orb: voice works in the background.")
     if sub in ("stop", "hush"):
         if hook := getattr(office.out, "hush", None):
             hook()

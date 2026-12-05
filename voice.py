@@ -190,6 +190,7 @@ class Speaker:
     def __init__(self, voice: str = VOICE, rate: int = RATE):
         self.voice, self.rate = voice, rate
         self.queue: list[str] = []
+        self.current = ""                     # what it's saying now (the orb's caption)
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.available = bool(shutil.which("say"))
@@ -211,6 +212,7 @@ class Speaker:
             self.proc = None
             return
         text = self.queue.pop(0)
+        self.current = text
         cmd = ["say", "-r", str(self.rate)] + (["-v", self.voice] if self.voice else [])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, text=True)
